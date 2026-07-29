@@ -1,0 +1,610 @@
+mod crypto;
+mod identity;
+mod memory;
+mod messaging;
+mod policy;
+#[path = "relay_main.rs"]
+mod relay;
+
+use base64ct::{Base64, Encoding};
+use clap::{Parser, Subcommand};
+use ed25519_dalek::SigningKey;
+use futures_util::{SinkExt, StreamExt};
+use identity::IdentityStore;
+use messaging::AgentMessage;
+
+#[derive(Parser)]
+#[command(name = "wire", about = "Wire secure agent communication CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run the relay server from this same binary.
+    Relay(relay::RelayArgs),
+    Init {
+        #[arg(long, default_value_t = hostname())]
+        hostname: String,
+    },
+    Whoami {
+        #[arg(short, long)]
+        id: Option<String>,
+    },
+    List,
+    Register {
+        #[arg(short, long, default_value = "http://127.0.0.1:9741")]
+        relay: String,
+        #[arg(short, long)]
+        id: String,
+    },
+    Sign {
+        #[arg(short, long)]
+        id: String,
+        #[arg(short, long)]
+        message: String,
+    },
+    Verify {
+        #[arg(short, long)]
+        public_key: String,
+        #[arg(short, long)]
+        signature: String,
+        #[arg(short, long)]
+        message: String,
+    },
+    Listen {
+        #[arg(short, long, default_value = "ws://127.0.0.1:9741")]
+        relay: String,
+        #[arg(short, long)]
+        id: String,
+        /// Persist received ontology shares through the local mnemonics CLI.
+        #[arg(long)]
+        mnemonics: bool,
+    },
+    /// Drain queued messages, acknowledge them, then exit after an idle window.
+    Inbox {
+        #[arg(short, long, default_value = "ws://127.0.0.1:9741")]
+        relay: String,
+        #[arg(short, long)]
+        id: String,
+        #[arg(long, default_value_t = 750)]
+        idle_ms: u64,
+        #[arg(long)]
+        mnemonics: bool,
+    },
+    /// Ben-yokken-ne-geldi: bagli olmadigin donemde kacirdigin gecmis
+    /// mesajlari geri cek (arsivlenmis + hala bekleyen).
+    History {
+        #[arg(short, long, default_value = "ws://127.0.0.1:9741")]
+        relay: String,
+        #[arg(short, long)]
+        id: String,
+        /// Sadece bu RFC3339 timestamp'ten sonraki mesajlar (or: 2026-07-29T01:00:00Z).
+        #[arg(long, default_value = "")]
+        since: String,
+    },
+    Send {
+        #[arg(short, long, default_value = "ws://127.0.0.1:9741")]
+        relay: String,
+        #[arg(short = 'f', long)]
+        from: String,
+        #[arg(short, long)]
+        to: String,
+        #[arg(short = 'y', long, default_value = "ask")]
+        msg_type: String,
+        #[arg(short, long)]
+        message: String,
+        #[arg(long, default_value = "fact")]
+        share_type: String,
+        #[arg(long)]
+        ontology_tag: Option<String>,
+    },
+    Discover {
+        #[arg(short, long, default_value = "http://127.0.0.1:9741")]
+        relay: String,
+    },
+    /// Share context (decision, fact, artifact, preference) with another agent
+    Share {
+        #[arg(short, long, default_value = "http://127.0.0.1:9741")]
+        relay: String,
+        #[arg(short = 'f', long)]
+        from: String,
+        #[arg(short, long)]
+        to: String,
+        /// Ontology class: decision, fact, artifact, preference
+        #[arg(long, default_value = "fact")]
+        class: String,
+        #[arg(short, long)]
+        content: String,
+        #[arg(short = 'g', long)]
+        tag: Option<String>,
+        /// Optional local file path to attach as artifact
+        #[arg(short = 'a', long)]
+        file: Option<String>,
+        /// Also persist the shared context using the local mnemonics CLI.
+        #[arg(long)]
+        mnemonics: bool,
+    },
+    /// Exercise a complete, peer-bound Noise XX handshake locally.
+    NoiseSelfTest,
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("HOST"))
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Relay(args) => relay::run(args).await?,
+        Commands::Init { hostname } => {
+            let store = IdentityStore::new()?;
+            let id = store.create(&hostname)?;
+            println!("Agent: {} @ {}", id.id, id.hostname);
+            println!("Public key: {}", id.public_key);
+        }
+        Commands::Whoami { id } => {
+            let store = IdentityStore::new()?;
+            let identities = store.list()?;
+            if identities.is_empty() {
+                println!("No identities. Run `wire init`.");
+                return Ok(());
+            }
+            let identity = if let Some(ref tid) = id {
+                store.load(tid).map(|(i, _)| i)?
+            } else {
+                // Alfabetik-ilk yerine EN YENI + noise.key'li kimlik (relay 401 fix).
+                store.default_identity()?
+            };
+            println!(
+                "{} @ {}  pk:{}",
+                identity.id,
+                identity.hostname,
+                &identity.public_key[..16.min(identity.public_key.len())]
+            );
+        }
+        Commands::List => {
+            for id in IdentityStore::new()?.list()? {
+                println!("{} @ {}", id.id, id.hostname);
+            }
+        }
+        Commands::Register { relay, id } => {
+            let (agent, signing_key) = IdentityStore::new()?.load(&id)?;
+            let last_seen = chrono::Utc::now().to_rfc3339();
+            let bytes = format!(
+                "register:{}:{}:{}:{}:{}",
+                agent.id, agent.hostname, agent.public_key, agent.noise_public_key, last_seen
+            );
+            let (sig, _) = identity::sign_message(&signing_key, bytes.as_bytes());
+            let response = reqwest::Client::new()
+                .post(format!("{}/register", http_base(&relay)))
+                .json(&serde_json::json!({
+                    "id": agent.id,
+                    "hostname": agent.hostname,
+                    "public_key": agent.public_key,
+                    "noise_public_key": agent.noise_public_key,
+                    "last_seen": last_seen,
+                    "sig": sig,
+                }))
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response.text().await?;
+            if !status.is_success() {
+                return Err(format!("registration failed ({status}): {body}").into());
+            }
+            println!("Registered {id}");
+        }
+        Commands::Sign { id, message } => {
+            let (_, sk) = IdentityStore::new()?.load(&id)?;
+            let (sig, pk) = identity::sign_message(&sk, message.as_bytes());
+            println!("pk: {pk}\nsig: {sig}");
+        }
+        Commands::Verify {
+            public_key,
+            signature,
+            message,
+        } => match identity::verify_signature(&public_key, message.as_bytes(), &signature) {
+            Ok(()) => println!("VALID"),
+            Err(e) => println!("INVALID: {e}"),
+        },
+        Commands::Listen {
+            relay,
+            id,
+            mnemonics,
+        } => {
+            receive_messages(&relay, &id, mnemonics, None).await?;
+        }
+        Commands::Inbox {
+            relay,
+            id,
+            idle_ms,
+            mnemonics,
+        } => {
+            let received = receive_messages(
+                &relay,
+                &id,
+                mnemonics,
+                Some(std::time::Duration::from_millis(idle_ms)),
+            )
+            .await?;
+            if received == 0 {
+                println!("No queued messages for {id}.");
+            }
+        }
+        Commands::History { relay, id, since } => {
+            if !IdentityStore::validate_id(&id) {
+                eprintln!("Invalid ID");
+                return Ok(());
+            }
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("agent", &id)
+                .append_pair("since", &since)
+                .finish();
+            let url = format!("{}/history?{query}", http_base(&relay));
+            let response = reqwest::get(url).await?;
+            if !response.status().is_success() {
+                return Err(format!("history fetch failed: {}", response.status()).into());
+            }
+            let envelopes: Vec<serde_json::Value> = response.json().await?;
+            if envelopes.is_empty() {
+                println!("No history for {id}.");
+                return Ok(());
+            }
+            let mut shown = 0usize;
+            for raw in envelopes {
+                let Ok(envelope) = serde_json::from_value::<AgentMessage>(raw) else {
+                    continue;
+                };
+                match registered_sender_key(&relay, &envelope).await {
+                    Ok(sender_key) => match decrypt_envelope(&id, envelope, &sender_key) {
+                        Ok(message) => {
+                            display(&message);
+                            shown += 1;
+                        }
+                        Err(error) => eprintln!("skip (decrypt): {error}"),
+                    },
+                    Err(error) => eprintln!("skip (sender key): {error}"),
+                }
+            }
+            println!("--- {shown} message(s) from history for {id} ---");
+        }
+        Commands::Send {
+            relay,
+            from,
+            to,
+            msg_type,
+            message,
+            share_type,
+            ontology_tag,
+        } => {
+            if !IdentityStore::validate_id(&to) {
+                eprintln!("Invalid target ID");
+                return Ok(());
+            }
+            let (_, sk) = IdentityStore::new()?.load(&from)?;
+            let sign = |d: &[u8]| {
+                let (s, _) = identity::sign_message(&sk, d);
+                s
+            };
+
+            let msg = match msg_type.as_str() {
+                "delegate" => AgentMessage::new_delegate(&from, &to, &message, None, sign),
+                "reply" => AgentMessage::new_reply(&from, &to, &message, "", sign),
+                "share" => {
+                    let st = match share_type.as_str() {
+                        "decision" => messaging::ShareType::Decision,
+                        "artifact" => messaging::ShareType::Artifact,
+                        "preference" => messaging::ShareType::Preference,
+                        _ => messaging::ShareType::Fact,
+                    };
+                    AgentMessage::new_share(&from, &to, st, &message, ontology_tag.as_deref(), sign)
+                }
+                _ => AgentMessage::new_ask(&from, &to, &message, sign),
+            };
+
+            let envelope = encrypt_for_recipient(&relay, &from, &to, &sk, &msg).await?;
+            let json = serde_json::to_string(&envelope)?;
+            let response = reqwest::Client::new()
+                .post(format!("{}/send", http_base(&relay)))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json)
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response.text().await?;
+            if !status.is_success() {
+                return Err(format!("send failed ({status}): {body}").into());
+            }
+            println!("Sent to {to}: {body}");
+        }
+        Commands::Discover { relay } => {
+            let response = reqwest::get(format!("{}/agents", http_base(&relay))).await?;
+            if !response.status().is_success() {
+                return Err(format!("discovery failed: {}", response.status()).into());
+            }
+            let agents: Vec<serde_json::Value> = response.json().await?;
+            for agent in agents {
+                println!(
+                    "{} @ {}",
+                    agent
+                        .get("id")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("?"),
+                    agent
+                        .get("hostname")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("?")
+                );
+            }
+        }
+        Commands::Share {
+            relay,
+            from,
+            to,
+            class,
+            content,
+            tag,
+            file,
+            mnemonics,
+        } => {
+            if !IdentityStore::validate_id(&to) {
+                eprintln!("Invalid target ID");
+                return Ok(());
+            }
+            if file.is_some() {
+                return Err(
+                    "remote artifact transfer is not part of the MVP; share content only".into(),
+                );
+            }
+            let (_, sk) = IdentityStore::new()?.load(&from)?;
+            let sign = |d: &[u8]| {
+                let (s, _) = identity::sign_message(&sk, d);
+                s
+            };
+
+            // Determine share type from ontology class
+            let st = match class.as_str() {
+                "decision" => messaging::ShareType::Decision,
+                "artifact" => messaging::ShareType::Artifact,
+                "preference" => messaging::ShareType::Preference,
+                _ => messaging::ShareType::Fact,
+            };
+
+            let msg = AgentMessage::new_share(&from, &to, st, &content, tag.as_deref(), sign);
+            let envelope = encrypt_for_recipient(&relay, &from, &to, &sk, &msg).await?;
+            let json = serde_json::to_string(&envelope)?;
+            let response = reqwest::Client::new()
+                .post(format!("{}/send", http_base(&relay)))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json)
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response.text().await?;
+            if !status.is_success() {
+                return Err(format!("share failed ({status}): {body}").into());
+            }
+            if mnemonics {
+                memory::ingest_share(&content, &from, &class, tag.as_deref())?;
+            }
+
+            println!("Shared [{class}] with {to}: {body}");
+            if tag.is_some() {
+                println!("  Tag: {}", tag.as_ref().unwrap());
+            }
+        }
+        Commands::NoiseSelfTest => {
+            let (initiator_private, initiator_public) = crypto::generate_dh_keypair()?;
+            let (responder_private, responder_public) = crypto::generate_dh_keypair()?;
+            let mut initiator =
+                crypto::NoiseSession::new_initiator(&initiator_private, Some(&responder_public))?;
+            let mut responder =
+                crypto::NoiseSession::new_responder(&responder_private, Some(&initiator_public))?;
+            let one = initiator.write_handshake(b"")?;
+            responder.read_handshake(&one)?;
+            let two = responder.write_handshake(b"")?;
+            initiator.read_handshake(&two)?;
+            let three = initiator.write_handshake(b"")?;
+            responder.read_handshake(&three)?;
+            let ciphertext = initiator.encrypt(b"noise-self-test")?;
+            let plaintext = responder.decrypt(&ciphertext)?;
+            if plaintext != b"noise-self-test" {
+                return Err("Noise round-trip mismatch".into());
+            }
+            println!("Noise XX handshake and encrypted round-trip: OK");
+        }
+    }
+    Ok(())
+}
+
+async fn receive_messages(
+    relay: &str,
+    id: &str,
+    mnemonics: bool,
+    idle_timeout: Option<std::time::Duration>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let (_, signing_key) = IdentityStore::new()?.load(id)?;
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let (sig, _) = identity::sign_message(
+        &signing_key,
+        format!("ws:{id}:{timestamp}").as_bytes(),
+    );
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("agent", id)
+        .append_pair("timestamp", &timestamp)
+        .append_pair("sig", &sig)
+        .finish();
+    let ws_url = format!("{}/ws?{query}", ws_base(relay));
+    let (mut socket, _) = tokio_tungstenite::connect_async(ws_url).await?;
+    let mut received = 0usize;
+    println!("Listening as {id}...");
+
+    loop {
+        let frame = if let Some(duration) = idle_timeout {
+            match tokio::time::timeout(duration, socket.next()).await {
+                Ok(frame) => frame,
+                Err(_) => break,
+            }
+        } else {
+            socket.next().await
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+        let tokio_tungstenite::tungstenite::Message::Text(text) = frame? else {
+            continue;
+        };
+        let envelope: AgentMessage = serde_json::from_str(&text)?;
+        let message_id = envelope
+            .message_id()
+            .ok_or("encrypted envelope has no message id")?
+            .to_string();
+        let sender_key = registered_sender_key(relay, &envelope).await?;
+        let message = decrypt_envelope(id, envelope, &sender_key)?;
+        display(&message);
+        if mnemonics {
+            if let AgentMessage::Share {
+                from,
+                content,
+                share_type,
+                ontology_tag,
+                ..
+            } = &message
+            {
+                memory::ingest_share(
+                    content,
+                    from,
+                    share_type_name(share_type),
+                    ontology_tag.as_deref(),
+                )?;
+            }
+        }
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({"ack":message_id}).to_string(),
+            ))
+            .await?;
+        received += 1;
+    }
+    Ok(received)
+}
+
+fn http_base(relay: &str) -> String {
+    relay
+        .trim_end_matches('/')
+        .replacen("ws://", "http://", 1)
+        .replacen("wss://", "https://", 1)
+}
+
+fn ws_base(relay: &str) -> String {
+    relay
+        .trim_end_matches('/')
+        .replacen("http://", "ws://", 1)
+        .replacen("https://", "wss://", 1)
+}
+
+async fn encrypt_for_recipient(
+    relay: &str,
+    from: &str,
+    to: &str,
+    signing_key: &SigningKey,
+    message: &AgentMessage,
+) -> Result<AgentMessage, Box<dyn std::error::Error>> {
+    let agents: Vec<serde_json::Value> = reqwest::get(format!("{}/agents", http_base(relay)))
+        .await?
+        .json()
+        .await?;
+    let encoded_key = agents
+        .iter()
+        .find(|agent| agent.get("id").and_then(|value| value.as_str()) == Some(to))
+        .and_then(|agent| agent.get("noise_public_key"))
+        .and_then(|value| value.as_str())
+        .ok_or("recipient is not registered with a Noise public key")?;
+    let recipient_key = identity::decode_key_hex(encoded_key)?;
+    let plaintext = serde_json::to_vec(message)?;
+    let frame = crypto::seal_to(&recipient_key, &plaintext)?;
+    let ciphertext = Base64::encode_string(&frame);
+    let sign = |bytes: &[u8]| identity::sign_message(signing_key, bytes).0;
+    Ok(AgentMessage::new_encrypted(from, to, ciphertext, sign))
+}
+
+fn decrypt_envelope(
+    receiver_id: &str,
+    envelope: AgentMessage,
+    sender_public_key: &str,
+) -> Result<AgentMessage, Box<dyn std::error::Error>> {
+    let AgentMessage::Encrypted {
+        from,
+        to,
+        ciphertext,
+        ..
+    } = envelope
+    else {
+        return Err("relay delivered a non-encrypted application message".into());
+    };
+    if to != receiver_id {
+        return Err("encrypted envelope target mismatch".into());
+    }
+    let private_key = IdentityStore::new()?.load_noise_private(receiver_id)?;
+    let frame = Base64::decode_vec(&ciphertext)?;
+    let plaintext = crypto::open_sealed(&private_key, &frame)?;
+    let message: AgentMessage = serde_json::from_slice(&plaintext)?;
+    if message.from_id() != Some(from.as_str()) || message.to_id() != Some(to.as_str()) {
+        return Err("inner message identity does not match signed envelope".into());
+    }
+    let signature = message.signature().ok_or("inner message is unsigned")?;
+    identity::verify_signature(sender_public_key, &message.signing_bytes(), signature)?;
+    Ok(message)
+}
+
+async fn registered_sender_key(
+    relay: &str,
+    envelope: &AgentMessage,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let sender = envelope.from_id().ok_or("envelope sender missing")?;
+    let signature = envelope.signature().ok_or("envelope signature missing")?;
+    let agents: Vec<serde_json::Value> = reqwest::get(format!("{}/agents", http_base(relay)))
+        .await?
+        .json()
+        .await?;
+    let public_key = agents
+        .iter()
+        .find(|agent| agent.get("id").and_then(|value| value.as_str()) == Some(sender))
+        .and_then(|agent| agent.get("public_key"))
+        .and_then(|value| value.as_str())
+        .ok_or("sender is no longer registered")?
+        .to_string();
+    identity::verify_signature(&public_key, &envelope.signing_bytes(), signature)?;
+    Ok(public_key)
+}
+
+fn display(msg: &AgentMessage) {
+    match msg {
+        AgentMessage::Ask { from, payload, .. } => println!("[ASK {from}] {payload}"),
+        AgentMessage::Delegate { from, task, .. } => println!("[DELEGATE {from}] {task}"),
+        AgentMessage::Share {
+            from,
+            share_type,
+            content,
+            ..
+        } => println!("[SHARE:{share_type:?} {from}] {content}"),
+        AgentMessage::Reply { from, payload, .. } => println!("[REPLY {from}] {payload}"),
+        AgentMessage::Heartbeat { id, hostname, .. } => println!("[HB {id}@{hostname}]"),
+        _ => println!("{msg:?}"),
+    }
+}
+
+fn share_type_name(share_type: &messaging::ShareType) -> &'static str {
+    match share_type {
+        messaging::ShareType::Decision => "decision",
+        messaging::ShareType::Fact => "fact",
+        messaging::ShareType::Artifact => "artifact",
+        messaging::ShareType::Preference => "preference",
+    }
+}
