@@ -260,15 +260,25 @@ async fn handle_request(
         }
         (&Method::GET, "/agents") => {
             let agents = state.agents.read().await;
+            let clients = state.ws_clients.read().await;
+            let query = req.uri().query().unwrap_or("");
+            let params: HashMap<String, String> =
+                url::form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect();
+            let online_only = params.get("online").map(|v| v == "true").unwrap_or(false);
             let list: Vec<serde_json::Value> = agents
                 .values()
+                .filter(|a| !online_only || clients.contains_key(&a.id))
                 .map(|a| {
+                    let status = if clients.contains_key(&a.id) { "online" } else { "offline" };
                     serde_json::json!({
                         "id": a.id,
                         "hostname": a.hostname,
                         "public_key": a.public_key,
                         "noise_public_key": a.noise_public_key,
                         "last_seen": a.last_seen,
+                        "status": status,
                     })
                 })
                 .collect();

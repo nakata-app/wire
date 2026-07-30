@@ -324,14 +324,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Sent to {to}: {body}");
         }
         Commands::Discover { relay } => {
-            let response = reqwest::get(format!("{}/agents", http_base(&relay))).await?;
+            let online_only = std::env::var("WIRE_DISCOVER_ALL").is_err();
+            let url = if online_only {
+                format!("{}/agents?online=true", http_base(&relay))
+            } else {
+                format!("{}/agents", http_base(&relay))
+            };
+            let response = reqwest::get(&url).await?;
             if !response.status().is_success() {
                 return Err(format!("discovery failed: {}", response.status()).into());
             }
             let agents: Vec<serde_json::Value> = response.json().await?;
             for agent in agents {
+                let status = agent
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
                 println!(
-                    "{} @ {}",
+                    "{} @ {} [{}]",
                     agent
                         .get("id")
                         .and_then(|value| value.as_str())
@@ -339,7 +349,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     agent
                         .get("hostname")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("?")
+                        .unwrap_or("?"),
+                    status
                 );
             }
         }
