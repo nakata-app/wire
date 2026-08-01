@@ -252,19 +252,39 @@ pub fn decode_key_hex(encoded: &str) -> Result<Vec<u8>, IdentityError> {
 
 // Minimal hex encode/decode (avoid extra crate)
 mod hex {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
     pub fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+            out.push(HEX_DIGITS[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
     }
 
     pub fn decode(s: &str) -> Result<Vec<u8>, String> {
         let s = s.trim();
-        if s.len() % 2 != 0 {
+        if !s.len().is_multiple_of(2) {
             return Err("hex string has odd length".into());
         }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
-            .collect()
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let hi = hex_value(pair[0]).ok_or_else(|| format!("invalid hex: {s}"))?;
+            let lo = hex_value(pair[1]).ok_or_else(|| format!("invalid hex: {s}"))?;
+            out.push((hi << 4) | lo);
+        }
+        Ok(out)
     }
 }
 
@@ -307,5 +327,14 @@ mod tests {
         let encoded = hex::encode(data);
         let decoded = hex::decode(&encoded).unwrap();
         assert_eq!(data.as_slice(), decoded.as_slice());
+    }
+
+    #[test]
+    fn test_hex_decode_accepts_uppercase_and_rejects_invalid() {
+        assert_eq!(hex::decode("ABCDEF").unwrap(), vec![0xab, 0xcd, 0xef]);
+        assert_eq!(hex::decode("AbCdEf").unwrap(), vec![0xab, 0xcd, 0xef]);
+        assert!(hex::decode("gg").is_err());
+        assert!(hex::decode("abc").is_err());
+        assert_eq!(hex::decode("  a1b2  ").unwrap(), vec![0xa1, 0xb2]);
     }
 }
