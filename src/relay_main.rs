@@ -627,6 +627,33 @@ impl ReplayCache {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn disconnect_removes_the_current_websocket_client() {
+        let clients = RwLock::new(HashMap::new());
+        let (sender, _receiver) = mpsc::channel(1);
+        clients.write().await.insert("codex".into(), sender.clone());
+
+        assert!(remove_ws_client_if_current(&clients, "codex", &sender).await);
+        assert!(!clients.read().await.contains_key("codex"));
+    }
+
+    #[tokio::test]
+    async fn stale_disconnect_preserves_a_replacement_connection() {
+        let clients = RwLock::new(HashMap::new());
+        let (stale_sender, _stale_receiver) = mpsc::channel(1);
+        let (current_sender, _current_receiver) = mpsc::channel(1);
+        clients
+            .write()
+            .await
+            .insert("codex".into(), current_sender.clone());
+
+        assert!(!remove_ws_client_if_current(&clients, "codex", &stale_sender).await);
+        let clients = clients.read().await;
+        assert!(clients
+            .get("codex")
+            .is_some_and(|sender| sender.same_channel(&current_sender)));
+    }
+
     #[test]
     fn replay_cache_is_bounded_and_rejects_duplicates() {
         let mut cache = ReplayCache::new(2);
@@ -750,6 +777,23 @@ mod tests {
     }
 }
 
+async fn remove_ws_client_if_current(
+    clients: &RwLock<HashMap<String, WsSender>>,
+    agent_id: &str,
+    connection: &WsSender,
+) -> bool {
+    let mut clients = clients.write().await;
+    if clients
+        .get(agent_id)
+        .is_some_and(|sender| sender.same_channel(connection))
+    {
+        clients.remove(agent_id);
+        true
+    } else {
+        false
+    }
+}
+
 async fn handle_ws_connection(
     mut ws: WebSocketStream<Upgraded>,
     state: SharedState,
@@ -808,12 +852,7 @@ async fn handle_ws_connection(
     }
 
     // Cleanup on disconnect
-    {
-        let mut clients = state.ws_clients.write().await;
-        if clients.get(agent_id).is_some_and(WsSender::is_closed) {
-            clients.remove(agent_id);
-        }
-    }
+    remove_ws_client_if_current(&state.ws_clients, agent_id, &tx).await;
     println!("WS disconnected: {agent_id}");
 }
 
