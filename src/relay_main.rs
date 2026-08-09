@@ -57,6 +57,10 @@ struct AppState {
     agents: RwLock<HashMap<String, AgentState>>,
     /// Connected WebSocket clients: agent_id -> list of senders
     ws_clients: RwLock<HashMap<String, WsSender>>,
+    /// Canli durum (pi-intercom tarzi): agent_id -> "idle" | "thinking" | "tool:<name>"
+    /// Display metadata'dir, auth degil. Register imza formatini bozmamak icin
+    /// ayri map'te tutulur; /status POST ile guncellenir, /agents'ta birlestirilir.
+    statuses: RwLock<HashMap<String, String>>,
     limiter: RwLock<RateLimiter>,
     policy_store: PolicyStore,
     seen_messages: RwLock<ReplayCache>,
@@ -111,6 +115,7 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
     let state: SharedState = Arc::new(AppState {
         agents: RwLock::new(initial_agents),
         ws_clients: RwLock::new(HashMap::new()),
+        statuses: RwLock::new(HashMap::new()),
         limiter: RwLock::new(RateLimiter::new()),
         policy_store: PolicyStore::new(),
         seen_messages: RwLock::new(ReplayCache::new(100_000)),
@@ -261,6 +266,7 @@ async fn handle_request(
         (&Method::GET, "/agents") => {
             let agents = state.agents.read().await;
             let clients = state.ws_clients.read().await;
+            let statuses = state.statuses.read().await;
             let query = req.uri().query().unwrap_or("");
             let params: HashMap<String, String> =
                 url::form_urlencoded::parse(query.as_bytes())
@@ -272,6 +278,12 @@ async fn handle_request(
                 .filter(|a| !online_only || clients.contains_key(&a.id))
                 .map(|a| {
                     let status = if clients.contains_key(&a.id) { "online" } else { "offline" };
+                    // Canli durum: online ise statuses map'inden idle/thinking/tool:<name>
+                    let live = if status == "online" {
+                        statuses.get(&a.id).cloned().unwrap_or_else(|| "idle".into())
+                    } else {
+                        String::new()
+                    };
                     serde_json::json!({
                         "id": a.id,
                         "hostname": a.hostname,
@@ -279,11 +291,43 @@ async fn handle_request(
                         "noise_public_key": a.noise_public_key,
                         "last_seen": a.last_seen,
                         "status": status,
+                        "live": live,
                     })
                 })
                 .collect();
             let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
             *response.body_mut() = Body::from(json);
+        }
+        (&Method::POST, "/status") => {
+            // Canli durum guncelle: {"id": "...", "status": "idle|thinking|tool:<name>"}
+            // Display metadata'dir; imza zorunlu degil (register zaten kimligi dogruladi).
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                let id = payload.get("id").and_then(serde_json::Value::as_str).unwrap_or("");
+                let status = payload.get("status").and_then(serde_json::Value::as_str).unwrap_or("");
+                if id.is_empty() || status.is_empty() {
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    *response.body_mut() = Body::from(r#"{"error":"id and status required"}"#);
+                    return Ok(response);
+                }
+                // Sadece bilinen agent'lar status guncelleyebilir.
+                let known = state.agents.read().await.contains_key(id);
+                if !known {
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    *response.body_mut() = Body::from(r#"{"error":"unknown agent"}"#);
+                    return Ok(response);
+                }
+                state.statuses.write().await.insert(id.to_string(), status.to_string());
+                *response.body_mut() = Body::from(r#"{"status":"ok"}"#);
+            } else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid json"}"#);
+            }
         }
         (&Method::GET, "/history") => {
             // Ben-yokken-ne-geldi: arsivlenmis (ack'lenmis) + hala bekleyen
