@@ -848,6 +848,10 @@ async fn handle_ws_connection(
     {
         let mut clients = state.ws_clients.write().await;
         clients.insert(agent_id.to_string(), tx.clone());
+        // New connection = fresh presence: drop any stale live status
+        // ("thinking"/"tool:..." from a previous connection), so a reconnected
+        // agent never shows a state its current connection never set.
+        state.statuses.write().await.remove(agent_id);
     }
     if let Some(queued) = state.pending.read().await.get(agent_id).cloned() {
         for message in queued {
@@ -897,6 +901,11 @@ async fn handle_ws_connection(
 
     // Cleanup on disconnect
     remove_ws_client_if_current(&state.ws_clients, agent_id, &tx).await;
+    // Offline = no live status. If this was still the current connection,
+    // clear the stale status so /agents shows an empty live field for it.
+    if !state.ws_clients.read().await.contains_key(agent_id) {
+        state.statuses.write().await.remove(agent_id);
+    }
     println!("WS disconnected: {agent_id}");
 }
 
