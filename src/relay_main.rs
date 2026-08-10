@@ -46,6 +46,26 @@ impl AgentState {
 const WS_CHANNEL_CAPACITY: usize = 1_000;
 type WsSender = mpsc::Sender<String>;
 
+/// 5 dakikalik challenge TTL (kayit suresi ile ayni politika).
+const AUTH_CHALLENGE_TTL_SECS: i64 = 300;
+const AUTH_CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone)]
+struct ChallengeRecord {
+    /// Kanitlanacak peer (challenge sahibi) kimligi.
+    agent_id: String,
+    /// Challenge'i ureten peer (sorgulayan). Bos ise: herhangi biri kanitlayabilir
+    /// (ornegin relay'e kayit dogrulamasi icin client-self proof).
+    challenger_id: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone)]
+struct ProofRecord {
+    agent_id: String,
+    verified_at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WsPush {
     Delivered,
@@ -61,6 +81,11 @@ struct AppState {
     /// Display metadata'dir, auth degil. Register imza formatini bozmamak icin
     /// ayri map'te tutulur; /status POST ile guncellenir, /agents'ta birlestirilir.
     statuses: RwLock<HashMap<String, String>>,
+    /// A2A AgentCard metadata: agent_id -> card JSON. POST /card ile imzali
+    /// yayinlanir; GET /agents?capability=&skill= filtrelerinde ve /agents
+    /// ciktisina merge edilir.
+    cards: RwLock<HashMap<String, serde_json::Value>>,
+    cards_path: PathBuf,
     limiter: RwLock<RateLimiter>,
     policy_store: PolicyStore,
     seen_messages: RwLock<ReplayCache>,
@@ -73,6 +98,14 @@ struct AppState {
     pins: RwLock<HashMap<String, (String, String)>>,
     pins_path: PathBuf,
     ws_proofs: RwLock<ReplayCache>,
+    /// A2A challenge/response: challenger'in urettigi nonce'lu tek-kullanimlik
+    /// challenge'lar. Notary deseni: relay, bir peer'in kimlik anahtarina
+    /// sahip oldugunu ANLIK kanitlamasini dogrular ve baska peer'larin
+    /// sorgusuna noter gibi cevap verir. TTL 5 dk, prove ile tuketilir.
+    auth_challenges: RwLock<HashMap<String, ChallengeRecord>>,
+    /// Kanitlanmis challenge'lar: challenge_id -> proof. verify sorgusunda
+    /// okunur; TTL 5 dk.
+    auth_proofs: RwLock<HashMap<String, ProofRecord>>,
 }
 
 type SharedState = Arc<AppState>;
@@ -92,9 +125,11 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
     let pins_path = state_dir.join("identity-pins.json");
     let pending_path = state_dir.join("pending.json");
     let archive_path = state_dir.join("archive.json");
+    let cards_path = state_dir.join("cards.json");
     let pins = load_pins(&pins_path)?;
     let pending = load_pending(&pending_path)?;
     let archive = load_pending(&archive_path)?;
+    let cards = load_cards(&cards_path)?;
     // Reboot sonrasi: pinlenmis kimliklerden agents map'ini onceden doldur.
     // Boylece gonderen henuz yeniden register olmasa bile /agents onun
     // anahtarini verir, gecmis mesajlar (history) cozulebilir kalir.
@@ -116,6 +151,8 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
         agents: RwLock::new(initial_agents),
         ws_clients: RwLock::new(HashMap::new()),
         statuses: RwLock::new(HashMap::new()),
+        cards: RwLock::new(cards),
+        cards_path,
         limiter: RwLock::new(RateLimiter::new()),
         policy_store: PolicyStore::new(),
         seen_messages: RwLock::new(ReplayCache::new(100_000)),
@@ -126,6 +163,8 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
         pins: RwLock::new(pins),
         pins_path,
         ws_proofs: RwLock::new(ReplayCache::new(100_000)),
+        auth_challenges: RwLock::new(HashMap::new()),
+        auth_proofs: RwLock::new(HashMap::new()),
     });
 
     let policy = state.policy_store.load();
@@ -138,6 +177,30 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     println!("Relay ready. Press Ctrl+C to stop.");
+    // A2A auth kayitlarini periyodik temizle: kanitlanmamis challenge'lar ve
+    // TTL'si dolmus proof'lar map'te birikmesin.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(AUTH_CHALLENGE_TTL);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let now = chrono::Utc::now();
+                let mut challenges = state.auth_challenges.write().await;
+                challenges.retain(|_, record| {
+                    now.signed_duration_since(record.created_at).num_seconds()
+                        <= AUTH_CHALLENGE_TTL_SECS
+                });
+                drop(challenges);
+                let mut proofs = state.auth_proofs.write().await;
+                proofs.retain(|_, proof| {
+                    now.signed_duration_since(proof.verified_at).num_seconds()
+                        <= AUTH_CHALLENGE_TTL_SECS
+                });
+            }
+        });
+    }
     run_http_api(cli.bind, state).await?;
     println!("Shutting down.");
     Ok(())
@@ -256,6 +319,56 @@ async fn handle_request(
         return Ok(response);
     }
 
+    // GET /agents/{id}/card: tek agent'in A2A-sekilli AgentCard'i.
+    // Agent yoksa 404; card yoksa da temel alanlar (id/hostname/status/live)
+    // doner. Path param: /agents/<hex-id>/card
+    if req.method() == Method::GET {
+        if let Some(agent_id) = req
+            .uri()
+            .path()
+            .strip_prefix("/agents/")
+            .and_then(|rest| rest.strip_suffix("/card"))
+        {
+            let mut response = Response::new(Body::empty());
+            let agents = state.agents.read().await;
+            let clients = state.ws_clients.read().await;
+            let statuses = state.statuses.read().await;
+            let cards = state.cards.read().await;
+            let Some(agent) = agents.get(agent_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"agent not found"}"#);
+                return Ok(response);
+            };
+            let status = if clients.contains_key(agent_id) {
+                "online"
+            } else {
+                "offline"
+            };
+            let live = if status == "online" {
+                statuses
+                    .get(agent_id)
+                    .cloned()
+                    .unwrap_or_else(|| "idle".into())
+            } else {
+                String::new()
+            };
+            let mut card = cards
+                .get(agent_id)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(obj) = card.as_object_mut() {
+                obj.remove("timestamp");
+                obj.insert("id".into(), serde_json::json!(agent.id));
+                obj.insert("hostname".into(), serde_json::json!(agent.hostname));
+                obj.insert("status".into(), serde_json::json!(status));
+                obj.insert("live".into(), serde_json::json!(live));
+            }
+            *response.body_mut() =
+                Body::from(serde_json::to_string(&card).unwrap_or_else(|_| "{}".into()));
+            return Ok(response);
+        }
+    }
+
     // HTTP routes
     let mut response = Response::new(Body::empty());
 
@@ -267,15 +380,19 @@ async fn handle_request(
             let agents = state.agents.read().await;
             let clients = state.ws_clients.read().await;
             let statuses = state.statuses.read().await;
+            let cards = state.cards.read().await;
             let query = req.uri().query().unwrap_or("");
             let params: HashMap<String, String> =
                 url::form_urlencoded::parse(query.as_bytes())
                     .into_owned()
                     .collect();
             let online_only = params.get("online").map(|v| v == "true").unwrap_or(false);
+            let capability = params.get("capability").cloned().unwrap_or_default();
+            let skill = params.get("skill").cloned().unwrap_or_default();
             let list: Vec<serde_json::Value> = agents
                 .values()
                 .filter(|a| !online_only || clients.contains_key(&a.id))
+                .filter(|a| card_matches(cards.get(&a.id), &capability, &skill))
                 .map(|a| {
                     let status = if clients.contains_key(&a.id) { "online" } else { "offline" };
                     // Canli durum: online ise statuses map'inden idle/thinking/tool:<name>
@@ -284,7 +401,7 @@ async fn handle_request(
                     } else {
                         String::new()
                     };
-                    serde_json::json!({
+                    let mut agent_json = serde_json::json!({
                         "id": a.id,
                         "hostname": a.hostname,
                         "public_key": a.public_key,
@@ -292,11 +409,155 @@ async fn handle_request(
                         "last_seen": a.last_seen,
                         "status": status,
                         "live": live,
-                    })
+                    });
+                    // A2A card alanlari varsa merge et; yoksa temel alanlar yeterli.
+                    if let Some(card) = cards.get(&a.id) {
+                        for key in [
+                            "name",
+                            "description",
+                            "url",
+                            "version",
+                            "capabilities",
+                            "skills",
+                        ] {
+                            if let Some(value) = card.get(key) {
+                                agent_json[key] = value.clone();
+                            }
+                        }
+                    }
+                    agent_json
                 })
                 .collect();
             let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
             *response.body_mut() = Body::from(json);
+        }
+        // ── A2A peer kimlik dogrulama (notary deseni) ────────────────────────
+        // Wire, mesajlari register imzasi ile korur ama bir peer'in kimligini
+        // ANLIK kanitlamasi icin (A2A trust-on-first-use) challenge/response
+        // gerekir. Relay noter gibi davranir:
+        //   1. challenger POST /auth/challenge {target}  -> nonce'lu challenge
+        //   2. hedef POST /auth/prove {challenge_id, proof(sig)}
+        //   3. herkes  POST /auth/verify {challenge_id}  -> kanit durumu
+        // Challenge tek-kullanimlik + 5 dk TTL; prove'da relay, hedefin
+        // kayitli public_key'i ile imzayi dogrular (key pinleme ile birlikte).
+        (&Method::POST, "/auth/challenge") => {
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid json"}"#);
+                return Ok(response);
+            };
+            let target = payload.get("target").and_then(serde_json::Value::as_str).unwrap_or("");
+            let challenger = payload.get("challenger").and_then(serde_json::Value::as_str).unwrap_or("");
+            if !IdentityStore::validate_id(target) {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid target"}"#);
+                return Ok(response);
+            }
+            let known = state.agents.read().await.contains_key(target);
+            if !known {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"unknown agent"}"#);
+                return Ok(response);
+            }
+            if !challenger.is_empty() && !IdentityStore::validate_id(challenger) {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid challenger"}"#);
+                return Ok(response);
+            }
+            let challenge_id = format!("ch{}", uuid::Uuid::now_v7().simple());
+            let record = ChallengeRecord {
+                agent_id: target.to_string(),
+                challenger_id: challenger.to_string(),
+                created_at: chrono::Utc::now(),
+            };
+            state.auth_challenges.write().await.insert(challenge_id.clone(), record);
+            *response.body_mut() = Body::from(
+                serde_json::json!({"challenge_id": challenge_id, "agent_id": target, "ttl_secs": AUTH_CHALLENGE_TTL_SECS}).to_string(),
+            );
+        }
+        (&Method::POST, "/auth/prove") => {
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid json"}"#);
+                return Ok(response);
+            };
+            let challenge_id = payload.get("challenge_id").and_then(serde_json::Value::as_str).unwrap_or("");
+            let proof = payload.get("proof").and_then(serde_json::Value::as_str).unwrap_or("");
+            let timestamp = payload.get("timestamp").and_then(serde_json::Value::as_str).unwrap_or("");
+            let Some(record) = state.auth_challenges.write().await.remove(challenge_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"unknown or expired challenge"}"#);
+                return Ok(response);
+            };
+            let age = chrono::Utc::now().signed_duration_since(record.created_at);
+            if age.num_seconds() > AUTH_CHALLENGE_TTL_SECS {
+                *response.status_mut() = StatusCode::GONE;
+                *response.body_mut() = Body::from(r#"{"error":"challenge expired"}"#);
+                return Ok(response);
+            }
+            let signed_bytes = format!("challenge:{challenge_id}:{timestamp}");
+            let agent = state.agents.read().await;
+            let Some(agent) = agent.get(&record.agent_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"target agent not registered"}"#);
+                return Ok(response);
+            };
+            let timestamp_ok = timestamp_is_fresh(timestamp);
+            let sig_ok = verify_signature(&agent.public_key, signed_bytes.as_bytes(), proof).is_ok();
+            if !timestamp_ok || !sig_ok {
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                *response.body_mut() = Body::from(r#"{"error":"invalid proof signature"}"#);
+                return Ok(response);
+            }
+            let proof_record = ProofRecord {
+                agent_id: record.agent_id.clone(),
+                verified_at: chrono::Utc::now(),
+            };
+            state.auth_proofs.write().await.insert(challenge_id.to_string(), proof_record);
+            *response.body_mut() = Body::from(
+                serde_json::json!({"status":"verified","agent_id": record.agent_id, "challenger_id": record.challenger_id}).to_string(),
+            );
+        }
+        (&Method::POST, "/auth/verify") => {
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid json"}"#);
+                return Ok(response);
+            };
+            let challenge_id = payload.get("challenge_id").and_then(serde_json::Value::as_str).unwrap_or("");
+            let proofs = state.auth_proofs.read().await;
+            let Some(proof) = proofs.get(challenge_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"no proof for challenge"}"#);
+                return Ok(response);
+            };
+            let age = chrono::Utc::now().signed_duration_since(proof.verified_at);
+            let expired = age.num_seconds() > AUTH_CHALLENGE_TTL_SECS;
+            *response.body_mut() = Body::from(
+                serde_json::json!({
+                    "status": if expired { "expired" } else { "verified" },
+                    "agent_id": proof.agent_id,
+                    "verified_at": proof.verified_at.to_rfc3339(),
+                }).to_string(),
+            );
         }
         (&Method::POST, "/status") => {
             // Canli durum guncelle: {"id": "...", "status": "idle|thinking|tool:<name>"}
@@ -462,6 +723,64 @@ async fn handle_request(
                 *response.body_mut() = Body::from(r#"{"error":"invalid json"}"#);
             }
         }
+        (&Method::POST, "/card") => {
+            // A2A AgentCard metadata yayini. Request body:
+            //   {id, name?, description?, url?, version?, capabilities?, skills?,
+            //    timestamp, sig}
+            // Imza, pinlenmis/public edilmis public key ile dogrulanir:
+            //   kanonik = "card:{id}:{version}:{body_digest}:{timestamp}"
+            //   body_digest = sha256(card metadata JSON; sig HARIc)
+            // Imza gecersiz veya key bilinmiyorsa 401. Register imza formatina
+            // (register:...) DOKUNULMAZ.
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            if let Ok(request) = serde_json::from_slice::<CardRequest>(&body_bytes) {
+                if !IdentityStore::validate_id(&request.id)
+                    || !timestamp_is_fresh(&request.timestamp)
+                {
+                    *response.status_mut() = StatusCode::UNAUTHORIZED;
+                    *response.body_mut() = Body::from(r#"{"error":"invalid card proof"}"#);
+                    return Ok(response);
+                }
+                let authenticated = {
+                    let agents = state.agents.read().await;
+                    agents.get(&request.id).is_some_and(|agent| {
+                        card_is_authentic(&request, &agent.public_key)
+                    })
+                };
+                if !authenticated {
+                    *response.status_mut() = StatusCode::UNAUTHORIZED;
+                    *response.body_mut() =
+                        Body::from(r#"{"error":"invalid card signature"}"#);
+                    return Ok(response);
+                }
+                let record = serde_json::to_value(CardMetadata::from(&request))
+                    .unwrap_or_else(|_| serde_json::json!({"id": request.id}));
+                {
+                    let mut cards = state.cards.write().await;
+                    cards.insert(request.id.clone(), record.clone());
+                    if let Err(error) = persist_cards(&state.cards_path, &cards) {
+                        cards.remove(&request.id);
+                        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                        *response.body_mut() = Body::from(
+                            serde_json::json!({"error":"card persistence failed","detail":error.to_string()})
+                                .to_string(),
+                        );
+                        return Ok(response);
+                    }
+                }
+                *response.status_mut() = StatusCode::OK;
+                *response.body_mut() =
+                    Body::from(r#"{"status":"card stored"}"#);
+            } else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid json"}"#);
+            }
+        }
         (&Method::POST, "/send") => {
             let max_size = state.policy_store.load().max_message_size;
             let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
@@ -620,6 +939,165 @@ fn valid_noise_public_key(encoded: &str) -> bool {
         && encoded
             .chars()
             .all(|character| character.is_ascii_hexdigit())
+}
+
+/// POST /card istek govdesi. Tum card alanlari opsiyoneldir (`serde(default)`),
+/// eski/eksik JSON'lar `None` olarak parse edilir.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CardRequest {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    capabilities: Option<serde_json::Value>,
+    #[serde(default)]
+    skills: Option<Vec<serde_json::Value>>,
+    timestamp: String,
+    sig: String,
+}
+
+/// Imza body_digest'i ve persist edilen kayit icin kullanilan kanonik card
+/// gorunumu. Alan sirasi sabittir: digest hem gonderen hem relay'de byte-birebir
+/// ayni uretilir. `sig` bu yapida YOKTUR (imza body_digest'in icine giremez).
+#[derive(Debug, Clone, Serialize)]
+struct CardMetadata<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capabilities: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: Option<&'a Vec<serde_json::Value>>,
+    timestamp: &'a str,
+}
+
+impl<'a> From<&'a CardRequest> for CardMetadata<'a> {
+    fn from(request: &'a CardRequest) -> Self {
+        Self {
+            id: &request.id,
+            name: request.name.as_deref(),
+            description: request.description.as_deref(),
+            url: request.url.as_deref(),
+            version: request.version.as_deref(),
+            capabilities: request.capabilities.as_ref(),
+            skills: request.skills.as_ref(),
+            timestamp: &request.timestamp,
+        }
+    }
+}
+
+/// Imzanin kapsadigi kanonik byte dizisi:
+/// `card:{id}:{version}:{body_digest}:{timestamp}`.
+///
+/// body_digest = sha256(canonical JSON; sig HARIC). Canonical JSON, eksik
+/// alanlari atlayan ve anahtarlari alfabetik siralayan `serde_json::Value`
+/// (BTreeMap) uzerinden uretilir. Bir client, ayni alanlari iceren JSON
+/// objesini (`json!` veya baska kutuphane) serialize ederse birebir ayni
+/// byte'lari uretir; struct alan sirasina bagimli degildir.
+fn card_signature_bytes(request: &CardRequest) -> Vec<u8> {
+    let metadata = serde_json::to_value(CardMetadata::from(request))
+        .and_then(|value| serde_json::to_string(&value))
+        .unwrap_or_default();
+    let digest = sha256_hex(metadata.as_bytes());
+    let version = request.version.as_deref().unwrap_or("");
+    format!("card:{}:{}:{}:{}", request.id, version, digest, request.timestamp).into_bytes()
+}
+
+fn card_is_authentic(request: &CardRequest, public_key: &str) -> bool {
+    verify_signature(public_key, &card_signature_bytes(request), &request.sig).is_ok()
+}
+
+/// /agents filtresi: `capability` ve/veya `skill` sorgusu verilmisse card eslesmeli.
+/// Değer yoksa filtre uygulanmaz. Card'i olmayan agent yalnizca filtresiz sorguda
+/// eslesir.
+fn card_matches(card: Option<&serde_json::Value>, capability: &str, skill: &str) -> bool {
+    let Some(card) = card else {
+        return capability.is_empty() && skill.is_empty();
+    };
+    if !capability.is_empty() && !has_capability(card.get("capabilities"), capability) {
+        return false;
+    }
+    if !skill.is_empty() && !has_skill(card.get("skills"), skill) {
+        return false;
+    }
+    true
+}
+
+fn has_capability(capabilities: Option<&serde_json::Value>, wanted: &str) -> bool {
+    match capabilities {
+        Some(serde_json::Value::Object(map)) => map.contains_key(wanted),
+        Some(serde_json::Value::Array(items)) => items.iter().any(|item| {
+            item.as_str() == Some(wanted)
+                || item.get("name").and_then(serde_json::Value::as_str) == Some(wanted)
+        }),
+        Some(serde_json::Value::String(s)) => s == wanted,
+        _ => false,
+    }
+}
+
+fn has_skill(skills: Option<&serde_json::Value>, wanted: &str) -> bool {
+    match skills {
+        Some(serde_json::Value::Array(items)) => items.iter().any(|item| {
+            item.as_str() == Some(wanted)
+                || item.get("name").and_then(serde_json::Value::as_str) == Some(wanted)
+        }),
+        Some(serde_json::Value::String(s)) => s == wanted,
+        _ => false,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    hex_encode(&digest)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn load_cards(
+    path: &std::path::Path,
+) -> Result<HashMap<String, serde_json::Value>, Box<dyn std::error::Error>> {
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+fn persist_cards(
+    path: &std::path::Path,
+    cards: &HashMap<String, serde_json::Value>,
+) -> Result<(), std::io::Error> {
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(
+        &temporary,
+        serde_json::to_vec(cards).map_err(std::io::Error::other)?,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(temporary, path)
 }
 
 struct ReplayCache {
@@ -818,6 +1296,105 @@ mod tests {
         assert_eq!(restored.len(), 12);
         assert!(restored.values().all(|queue| queue.len() == 50));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn card_signature_accepts_valid_and_rejects_tampering() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let mut csprng = rand::rngs::OsRng;
+        let signing_key = SigningKey::generate(&mut csprng);
+        let public_key = hex_encode(signing_key.verifying_key().as_bytes());
+
+        let request = CardRequest {
+            id: "aabbccdd".to_string(),
+            name: Some("Agent Alpha".into()),
+            description: Some("does things".into()),
+            url: None,
+            version: Some("1.2.3".into()),
+            capabilities: Some(serde_json::json!({
+                "streaming": false,
+                "pushNotifications": true,
+            })),
+            skills: Some(vec![serde_json::json!({"name": "coding"})]),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            sig: String::new(),
+        };
+        let signature = signing_key.sign(&card_signature_bytes(&request));
+        let mut signed = request;
+        signed.sig = hex_encode(&signature.to_bytes());
+
+        assert!(card_is_authentic(&signed, &public_key));
+
+        // POST wirpath'i: serialize ol -> tekrar parse -> dogrula.
+        let body = serde_json::to_vec(&signed).unwrap();
+        let parsed: CardRequest = serde_json::from_slice(&body).unwrap();
+        assert!(card_is_authentic(&parsed, &public_key));
+
+        // Metadata degistirildi -> digest degisir -> imza gecersiz.
+        let mut tampered = signed.clone();
+        tampered.description = Some("changed".into());
+        assert!(!card_is_authentic(&tampered, &public_key));
+
+        // Imzanin kendisi bozuk.
+        let mut bad_sig = signed.clone();
+        bad_sig.sig = "0".repeat(128);
+        assert!(!card_is_authentic(&bad_sig, &public_key));
+
+        // Bilinmeyen key.
+        assert!(!card_is_authentic(&parsed, &"11".repeat(32)));
+    }
+
+    #[test]
+    fn cards_persist_and_reload_round_trip() {
+        let dir = std::env::temp_dir().join(format!("wire-cards-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cards.json");
+        let mut cards = HashMap::new();
+        cards.insert(
+            "aabbccdd".into(),
+            serde_json::json!({
+                "id": "aabbccdd",
+                "name": "Alpha",
+                "capabilities": {"streaming": true},
+                "skills": [{"name": "coding"}],
+            }),
+        );
+        persist_cards(&path, &cards).unwrap();
+        let restored = load_cards(&path).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored
+                .get("aabbccdd")
+                .and_then(|card| card.get("name"))
+                .and_then(serde_json::Value::as_str),
+            Some("Alpha")
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn skill_and_capability_filters_match_cards() {
+        let card = serde_json::json!({
+            "id": "abc",
+            "capabilities": {"streaming": false, "pushNotifications": true},
+            "skills": [{"name": "coding", "description": "writes code"}],
+        });
+        assert!(card_matches(Some(&card), "streaming", ""));
+        assert!(card_matches(Some(&card), "pushNotifications", ""));
+        assert!(card_matches(Some(&card), "", "coding"));
+        assert!(!card_matches(Some(&card), "video", ""));
+        assert!(!card_matches(Some(&card), "", "design"));
+        assert!(card_matches(Some(&card), "", ""));
+
+        // Card yok: yalnizca filtresiz sorguda eslesir.
+        assert!(card_matches(None, "", ""));
+        assert!(!card_matches(None, "streaming", ""));
+        assert!(!card_matches(None, "", "coding"));
+
+        // Duz string skill listesi.
+        let string_skills = serde_json::json!({"skills": ["coding", "design"]});
+        assert!(card_matches(Some(&string_skills), "", "design"));
+        assert!(!card_matches(Some(&string_skills), "", "nope"));
     }
 }
 

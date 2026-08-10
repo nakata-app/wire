@@ -128,6 +128,44 @@ enum Commands {
     },
     /// Exercise a complete, peer-bound Noise XX handshake locally.
     NoiseSelfTest,
+    /// A2A peer kimlik dogrulama (notary deseni).
+    ///
+    /// `wire auth challenge --target X`  : relay'den X icin challenge al.
+    /// `wire auth prove --id X --challenge-id C` : X, challenge'i imzayla kanitlar.
+    /// `wire auth verify --challenge-id C` : challenge'in kanitlandigini sorgula.
+    Auth(AuthArgs),
+}
+
+#[derive(clap::Args)]
+struct AuthArgs {
+    #[command(subcommand)]
+    action: AuthAction,
+    #[arg(short, long, default_value = "http://127.0.0.1:9741", global = true)]
+    relay: String,
+}
+
+#[derive(clap::Subcommand)]
+enum AuthAction {
+    /// Relay'den hedef peer icin tek-kullanimlik challenge al.
+    Challenge {
+        #[arg(short, long)]
+        target: String,
+        /// Challenge'i kimin urettigini kaydet (opsiyonel).
+        #[arg(long, default_value = "")]
+        challenger: String,
+    },
+    /// Challenge'i kendi imzasiyla kanitla.
+    Prove {
+        #[arg(short, long)]
+        id: String,
+        #[arg(long)]
+        challenge_id: String,
+    },
+    /// Bir challenge'in kanitlanip kanitlanmadigini sorgula.
+    Verify {
+        #[arg(long)]
+        challenge_id: String,
+    },
 }
 
 fn hostname() -> String {
@@ -429,6 +467,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("Noise round-trip mismatch".into());
             }
             println!("Noise XX handshake and encrypted round-trip: OK");
+        }
+        Commands::Auth(args) => {
+            let relay = args.relay;
+            let action = args.action;
+            let http = http_base(&relay);
+            match action {
+                AuthAction::Challenge { target, challenger } => {
+                    if !IdentityStore::validate_id(&target) {
+                        return Err("invalid target ID".into());
+                    }
+                    let client = reqwest::Client::new();
+                    let mut body = serde_json::json!({ "target": target });
+                    if !challenger.is_empty() {
+                        if !IdentityStore::validate_id(&challenger) {
+                            return Err("invalid challenger ID".into());
+                        }
+                        body["challenger"] = serde_json::json!(challenger);
+                    }
+                    let response = client
+                        .post(format!("{http}/auth/challenge"))
+                        .json(&body)
+                        .send()
+                        .await?;
+                    let status = response.status();
+                    let text = response.text().await?;
+                    if !status.is_success() {
+                        return Err(format!("challenge failed ({status}): {text}").into());
+                    }
+                    let payload: serde_json::Value = serde_json::from_str(&text)?;
+                    println!(
+                        "challenge_id: {}\nagent_id: {}\nttl_secs: {}",
+                        payload["challenge_id"].as_str().unwrap_or("?"),
+                        payload["agent_id"].as_str().unwrap_or("?"),
+                        payload["ttl_secs"].as_i64().unwrap_or(-1)
+                    );
+                }
+                AuthAction::Prove { id, challenge_id } => {
+                    if !IdentityStore::validate_id(&id) {
+                        return Err("invalid ID".into());
+                    }
+                    let (_, signing_key) = IdentityStore::new()?.load(&id)?;
+                    let timestamp = chrono::Utc::now().to_rfc3339();
+                    let signed_bytes = format!("challenge:{challenge_id}:{timestamp}");
+                    let (proof, _) =
+                        identity::sign_message(&signing_key, signed_bytes.as_bytes());
+                    let response = reqwest::Client::new()
+                        .post(format!("{http}/auth/prove"))
+                        .json(&serde_json::json!({
+                            "challenge_id": challenge_id,
+                            "proof": proof,
+                            "timestamp": timestamp,
+                        }))
+                        .send()
+                        .await?;
+                    let status = response.status();
+                    let text = response.text().await?;
+                    if !status.is_success() {
+                        return Err(format!("prove failed ({status}): {text}").into());
+                    }
+                    println!("{text}");
+                }
+                AuthAction::Verify { challenge_id } => {
+                    let response = reqwest::Client::new()
+                        .post(format!("{http}/auth/verify"))
+                        .json(&serde_json::json!({ "challenge_id": challenge_id }))
+                        .send()
+                        .await?;
+                    let status = response.status();
+                    let text = response.text().await?;
+                    if status == reqwest::StatusCode::NOT_FOUND {
+                        println!("no proof yet for challenge {challenge_id}");
+                        return Ok(());
+                    }
+                    if !status.is_success() {
+                        return Err(format!("verify failed ({status}): {text}").into());
+                    }
+                    println!("{text}");
+                }
+            }
         }
     }
     Ok(())

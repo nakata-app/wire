@@ -150,3 +150,94 @@ fn twelve_agents_deliver_ack_and_survive_relay_restart() {
     restarted.wait().ok();
     fs::remove_dir_all(home).ok();
 }
+
+fn auth_challenge(home: &Path, relay: &str, target: &str) -> String {
+    let output = Command::new(binary())
+        .args(["auth", "challenge", "--relay", relay, "--target", target])
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wire auth challenge failed\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("challenge_id: "))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a2a_challenge_prove_verify_flow() {
+    let home = temp_home();
+    let state = home.join("relay-state");
+    let alice = create_identity(&home, 0);
+    let bob = create_identity(&home, 1);
+
+    let addr = free_addr();
+    let relay = format!("http://{addr}");
+    let mut server = start_relay(&home, &state, &addr);
+    register(&home, &relay, &alice);
+    register(&home, &relay, &bob);
+
+    // 1. Alice, Bob icin challenge uretir.
+    let challenge_id = auth_challenge(&home, &relay, &bob);
+
+    // 2. Henuz kanit yok.
+    let verify = Command::new(binary())
+        .args(["auth", "verify", "--relay", &relay, "--challenge-id", &challenge_id])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(
+        stdout.contains("no proof yet"),
+        "expected no proof yet, got: {stdout}"
+    );
+
+    // 3. Bob kendini kanitlar (kendi imzasiyla).
+    let prove = Command::new(binary())
+        .args(["auth", "prove", "--relay", &relay, "--id", &bob, "--challenge-id", &challenge_id])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        prove.status.success(),
+        "auth prove failed\nstderr: {}",
+        String::from_utf8_lossy(&prove.stderr)
+    );
+
+    // 4. Alice kaniti dogrular.
+    let verify = Command::new(binary())
+        .args(["auth", "verify", "--relay", &relay, "--challenge-id", &challenge_id])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "auth verify failed\nstderr: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(
+        stdout.contains("\"status\":\"verified\"") && stdout.contains(&format!("\"agent_id\":\"{bob}\"")),
+        "expected verified for {bob}, got: {stdout}"
+    );
+
+    // 5. Challenge tek kullanimlik: ikinci prove reddedilir.
+    let replay = Command::new(binary())
+        .args(["auth", "prove", "--relay", &relay, "--id", &bob, "--challenge-id", &challenge_id])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        !replay.status.success(),
+        "replayed challenge must be rejected"
+    );
+
+    server.kill().ok();
+    server.wait().ok();
+    fs::remove_dir_all(home).ok();
+}
