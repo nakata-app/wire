@@ -456,7 +456,19 @@ async fn receive_messages(
     let mut received = 0usize;
     println!("Listening as {id}...");
 
+    // Orphan guard: if the parent process dies, this listener would otherwise
+    // keep its WebSocket open forever and the relay would report a dead agent
+    // as online. Track the parent PID and exit as soon as it is gone.
+    let parent_pid = unsafe { libc::getppid() };
+
     loop {
+        // Parent died (reparented to init, or kill(pid, 0) fails): shut down
+        // instead of lingering as an orphan that fakes an online status.
+        let current_ppid = unsafe { libc::getppid() };
+        if current_ppid != parent_pid || unsafe { libc::kill(parent_pid, 0) } != 0 {
+            eprintln!("parent process {parent_pid} is gone; exiting listener");
+            break;
+        }
         let frame = if let Some(duration) = idle_timeout {
             match tokio::time::timeout(duration, socket.next()).await {
                 Ok(frame) => frame,
