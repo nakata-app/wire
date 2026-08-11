@@ -46,6 +46,11 @@ impl AgentState {
 const WS_CHANNEL_CAPACITY: usize = 1_000;
 type WsSender = mpsc::Sender<String>;
 
+/// Half-open WS tespiti: bu aralikla ping atilir, bu sure kadar hicbir inbound
+/// frame gelmezse baglanti dusurulur (peer hayalet gibi online kalmasin).
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const WS_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// 5 dakikalik challenge TTL (kayit suresi ile ayni politika).
 const AUTH_CHALLENGE_TTL_SECS: i64 = 300;
 const AUTH_CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -1438,8 +1443,13 @@ async fn handle_ws_connection(
         }
     }
 
-    // Single select loop: read from push channel OR read from WebSocket
+    // Single select loop: read from push channel OR read from WebSocket.
+    // Half-open TCP connections (peer process died without a clean WS close)
+    // would otherwise keep this agent "online" forever. Ping periodically and
+    // drop the connection when the peer stops answering (no Pong, no data).
+    let mut last_activity = std::time::Instant::now();
     loop {
+        let ping_deadline = std::time::Instant::now() + WS_PING_INTERVAL;
         tokio::select! {
             // Push channel → forward to WebSocket
             msg = rx.recv() => {
@@ -1456,11 +1466,16 @@ async fn handle_ws_connection(
             ws_msg = ws.next() => {
                 match ws_msg {
                     Some(Ok(Message::Ping(p))) => {
+                        last_activity = std::time::Instant::now();
                         if ws.send(Message::Pong(p)).await.is_err() {
                             break;
                         }
                     }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = std::time::Instant::now();
+                    }
                     Some(Ok(Message::Text(text))) => {
+                        last_activity = std::time::Instant::now();
                         if let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) {
                             if let Some(message_id) = frame.get("ack").and_then(|value| value.as_str()) {
                                 acknowledge_pending(&state, agent_id, message_id).await;
@@ -1471,6 +1486,17 @@ async fn handle_ws_connection(
                     Some(Err(_)) => break,
                     None => break,
                     _ => {} // ignore other messages
+                }
+            }
+            // Liveness probe: no inbound frame from the peer for a while → the
+            // connection is half-open; drop it so the peer stops being reported
+            // as online. Also send our own ping so healthy clients can answer.
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(ping_deadline)) => {
+                if last_activity.elapsed() >= WS_PING_TIMEOUT {
+                    break;
+                }
+                if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
                 }
             }
         }

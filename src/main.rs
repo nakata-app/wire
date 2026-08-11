@@ -597,7 +597,18 @@ async fn receive_messages(
         let Some(frame) = frame else {
             break;
         };
-        let tokio_tungstenite::tungstenite::Message::Text(text) = frame? else {
+        let frame = match frame? {
+            // Relay liveness probe'u: Pong dondurmek zorunlu, yoksa relay
+            // yari-acik baglantiyi dusurur (agent hayalet gibi online kalmasin).
+            tokio_tungstenite::tungstenite::Message::Ping(payload) => {
+                socket
+                    .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
+                    .await?;
+                continue;
+            }
+            other => other,
+        };
+        let tokio_tungstenite::tungstenite::Message::Text(text) = frame else {
             continue;
         };
         let envelope: AgentMessage = serde_json::from_str(&text)?;
