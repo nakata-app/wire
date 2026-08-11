@@ -378,18 +378,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .get("status")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
-                println!(
-                    "{} @ {} [{}]",
-                    agent
-                        .get("id")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("?"),
-                    agent
-                        .get("hostname")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("?"),
-                    status
-                );
+                let id = agent
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("?");
+                let hostname = agent
+                    .get("hostname")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                // Hostname kaydedilmemis peer'lar icin anlasilir isim: peer:<id6>.
+                let name = if hostname.is_empty() {
+                    format!("peer:{}", &id[..id.len().min(6)])
+                } else {
+                    hostname.to_string()
+                };
+                println!("{} @ {} [{}]", id, name, status);
             }
         }
         Commands::Share {
