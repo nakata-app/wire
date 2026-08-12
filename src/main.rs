@@ -8,6 +8,7 @@ mod relay;
 
 use base64ct::{Base64, Encoding};
 use clap::{Parser, Subcommand};
+use colored::*;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use identity::IdentityStore;
@@ -236,7 +237,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !status.is_success() {
                 return Err(format!("registration failed ({status}): {body}").into());
             }
-            println!("Registered {id}");
+            println!("{} {}", "✓".green().bold(), id.green());
         }
         Commands::Sign { id, message } => {
             let (_, sk) = IdentityStore::new()?.load(&id)?;
@@ -272,7 +273,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
             if received == 0 {
-                println!("No queued messages for {id}.");
+                println!("{} No queued messages for {}.", "○".yellow(), id.dimmed());
             }
         }
         Commands::History { relay, id, since } => {
@@ -291,7 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let envelopes: Vec<serde_json::Value> = response.json().await?;
             if envelopes.is_empty() {
-                println!("No history for {id}.");
+                println!("{} No history for {}.", "○".yellow(), id.dimmed());
                 return Ok(());
             }
             let mut shown = 0usize;
@@ -359,7 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !status.is_success() {
                 return Err(format!("send failed ({status}): {body}").into());
             }
-            println!("Sent to {to}: {body}");
+            println!("{} {} {} {}", "✓".green().bold(), "Sent to".green(), to.green().bold(), body);
         }
         Commands::Discover { relay } => {
             let online_only = std::env::var("WIRE_DISCOVER_ALL").is_err();
@@ -392,7 +393,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     hostname.to_string()
                 };
-                println!("{} @ {} [{}]", id, name, status);
+                let dot = if status == "online" { "●".green() } else { "○".red() };
+                println!("{} {} @ {} [{}]", dot, id.dimmed(), name.bold(), status);
             }
         }
         Commands::Share {
@@ -446,7 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 memory::ingest_share(&content, &from, &class, tag.as_deref())?;
             }
 
-            println!("Shared [{class}] with {to}: {body}");
+            println!("{} {} [{class}] with {}: {}", "✓".green().bold(), "Shared".green(), to.green().bold(), body);
             if tag.is_some() {
                 println!("  Tag: {}", tag.as_ref().unwrap());
             }
@@ -740,16 +742,16 @@ async fn registered_sender_key(
 
 fn display(msg: &AgentMessage) {
     match msg {
-        AgentMessage::Ask { from, payload, .. } => println!("[ASK {from}] {payload}"),
-        AgentMessage::Delegate { from, task, .. } => println!("[DELEGATE {from}] {task}"),
+        AgentMessage::Ask { from, payload, .. } => println!("{} [ASK {}] {}", "●".green(), from.dimmed(), payload),
+        AgentMessage::Delegate { from, task, .. } => println!("{} [DELEGATE {}] {}", "●".yellow(), from.dimmed(), task),
         AgentMessage::Share {
             from,
             share_type,
             content,
             ..
-        } => println!("[SHARE:{share_type:?} {from}] {content}"),
-        AgentMessage::Reply { from, payload, .. } => println!("[REPLY {from}] {payload}"),
-        AgentMessage::Heartbeat { id, hostname, .. } => println!("[HB {id}@{hostname}]"),
+        } => println!("{} [SHARE:{share_type:?} {}] {}", "●".blue(), from.dimmed(), content),
+        AgentMessage::Reply { from, payload, .. } => println!("{} [REPLY {}] {}", "●".cyan(), from.dimmed(), payload),
+        AgentMessage::Heartbeat { id, hostname, .. } => println!("{} [HB {}@{}]", "●".magenta(), id.dimmed(), hostname),
         _ => println!("{msg:?}"),
     }
 }
