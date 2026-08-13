@@ -94,10 +94,10 @@ pub enum ShareType {
     Preference,
 }
 
-/// A2A Part modelini andiran, imzali mesaj icinde tasinan yapisal bir task
-/// icerik parcası. `payload` legacy alani olarak kalir; bu alan da ayni
-/// mesajin icinde tasinir. Yalnizca ic mesajda (Noise ciphertext icinde)
-/// kullanilir; relay hicbir zaman plaintext gormez.
+/// A structural task part carried inside a signed message, resembling the A2A
+/// Part model. `payload` stays as the legacy field; this field is carried in
+/// the same message. Only used in internal messages (inside the Noise
+/// ciphertext); the relay never sees plaintext.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum MessagePart {

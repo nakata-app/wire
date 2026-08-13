@@ -1030,9 +1030,9 @@ fn card_is_authentic(request: &CardRequest, public_key: &str) -> bool {
     verify_signature(public_key, &card_signature_bytes(request), &request.sig).is_ok()
 }
 
-/// /agents filtresi: `capability` ve/veya `skill` sorgusu verilmisse card eslesmeli.
-/// Değer yoksa filtre uygulanmaz. Card'i olmayan agent yalnizca filtresiz sorguda
-/// eslesir.
+/// /agents filter: when `capability` and/or `skill` query params are given,
+/// the card must match. Without a value no filter applies. Agents without a
+/// card only match in unfiltered queries.
 fn card_matches(card: Option<&serde_json::Value>, capability: &str, skill: &str) -> bool {
     let Some(card) = card else {
         return capability.is_empty() && skill.is_empty();
