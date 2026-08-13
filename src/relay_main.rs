@@ -1,5 +1,5 @@
 use crate::identity::{verify_signature, IdentityStore};
-use crate::messaging::AgentMessage;
+use crate::messaging::{AgentMessage, AuditConsent, AuditQuery, AuditReceipt, AuditRevoke};
 use crate::policy::{PolicyDecision, PolicyStore, RateLimiter};
 use clap::Args;
 use futures_util::{SinkExt, StreamExt};
@@ -54,6 +54,9 @@ const WS_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// 5 dakikalik challenge TTL (kayit suresi ile ayni politika).
 const AUTH_CHALLENGE_TTL_SECS: i64 = 300;
 const AUTH_CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+/// Audit consent is intentionally short-lived; V1 never exposes plaintext.
+const AUDIT_MAX_TTL_SECS: i64 = 3_600;
+const AUDIT_RECEIPT_CAP_PER_ID: usize = 2_000;
 
 #[derive(Clone)]
 struct ChallengeRecord {
@@ -104,6 +107,15 @@ struct AppState {
     /// baglanip `/history` ile ben-yokken-ne-geldi'yi geri cekebilsin diye.
     archive: RwLock<HashMap<String, VecDeque<String>>>,
     archive_path: PathBuf,
+    /// Short-lived, two-sided consent grants keyed by audit id.
+    audit_consents: RwLock<HashMap<String, Vec<AuditConsent>>>,
+    audit_consents_path: PathBuf,
+    /// Hash/metadata receipts only; plaintext is never stored here.
+    audit_receipts: RwLock<HashMap<String, Vec<AuditReceipt>>>,
+    audit_receipts_path: PathBuf,
+    audit_revokes: RwLock<HashMap<String, Vec<AuditRevoke>>>,
+    audit_revokes_path: PathBuf,
+    audit_seen_queries: RwLock<ReplayCache>,
     pins: RwLock<HashMap<String, (String, String)>>,
     pins_path: PathBuf,
     ws_proofs: RwLock<ReplayCache>,
@@ -134,10 +146,16 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
     let pins_path = state_dir.join("identity-pins.json");
     let pending_path = state_dir.join("pending.json");
     let archive_path = state_dir.join("archive.json");
+    let audit_consents_path = state_dir.join("audit-consents.json");
+    let audit_receipts_path = state_dir.join("audit-receipts.json");
+    let audit_revokes_path = state_dir.join("audit-revokes.json");
     let cards_path = state_dir.join("cards.json");
     let pins = load_pins(&pins_path)?;
     let pending = load_pending(&pending_path)?;
     let archive = load_pending(&archive_path)?;
+    let audit_consents = load_audit_consents(&audit_consents_path)?;
+    let audit_receipts = load_audit_receipts(&audit_receipts_path)?;
+    let audit_revokes = load_audit_revokes(&audit_revokes_path)?;
     let cards = load_cards(&cards_path)?;
     // Reboot sonrasi: pinlenmis kimliklerden agents map'ini onceden doldur.
     // Boylece gonderen henuz yeniden register olmasa bile /agents onun
@@ -169,6 +187,13 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
         pending_path,
         archive: RwLock::new(archive),
         archive_path,
+        audit_consents: RwLock::new(audit_consents),
+        audit_consents_path,
+        audit_receipts: RwLock::new(audit_receipts),
+        audit_receipts_path,
+        audit_revokes: RwLock::new(audit_revokes),
+        audit_revokes_path,
+        audit_seen_queries: RwLock::new(ReplayCache::new(100_000)),
         pins: RwLock::new(pins),
         pins_path,
         ws_proofs: RwLock::new(ReplayCache::new(100_000)),
@@ -647,6 +672,320 @@ async fn handle_request(
                 }
             }
         }
+        (&Method::POST, "/audit/consent") => {
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            let Ok(consent) = serde_json::from_slice::<AuditConsent>(&body_bytes) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit consent"}"#);
+                return Ok(response);
+            };
+            if !valid_audit_token(&consent.audit_id)
+                || !IdentityStore::validate_id(&consent.subject_id)
+                || !IdentityStore::validate_id(&consent.peer_id)
+                || !IdentityStore::validate_id(&consent.auditor_id)
+                || !valid_audit_token(&consent.nonce)
+                || consent.subject_id == consent.peer_id
+                || !timestamp_is_fresh(&consent.issued_at)
+                || !audit_expiry_is_valid(&consent.issued_at, &consent.expires_at)
+            {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit consent fields"}"#);
+                return Ok(response);
+            }
+            let agents = state.agents.read().await;
+            let Some(subject) = agents.get(&consent.subject_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"unknown consent subject"}"#);
+                return Ok(response);
+            };
+            if !agents.contains_key(&consent.peer_id)
+                || !agents.contains_key(&consent.auditor_id)
+                || verify_signature(
+                    &subject.public_key,
+                    &consent.signing_bytes(),
+                    &consent.sig,
+                )
+                .is_err()
+            {
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit consent signature"}"#);
+                return Ok(response);
+            }
+            drop(agents);
+
+            let mut consents = state.audit_consents.write().await;
+            let previous = consents.clone();
+            {
+                let entries = consents.entry(consent.audit_id.clone()).or_default();
+                if entries.iter().any(|existing| existing.nonce == consent.nonce) {
+                    *response.status_mut() = StatusCode::CONFLICT;
+                    *response.body_mut() = Body::from(r#"{"error":"audit consent nonce replay"}"#);
+                    return Ok(response);
+                }
+                entries.retain(|existing| {
+                    !(existing.subject_id == consent.subject_id
+                        && existing.peer_id == consent.peer_id
+                        && existing.auditor_id == consent.auditor_id)
+                });
+                entries.push(consent.clone());
+            }
+            if let Err(error) = persist_json(&state.audit_consents_path, &*consents) {
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                *consents = previous;
+                *response.body_mut() = Body::from(
+                    serde_json::json!({"error":"audit consent persistence failed","detail":error.to_string()})
+                        .to_string(),
+                );
+                return Ok(response);
+            }
+            *response.body_mut() = Body::from(
+                serde_json::json!({
+                    "status":"consent_recorded",
+                    "audit_id":consent.audit_id,
+                    "expires_at":consent.expires_at,
+                })
+                .to_string(),
+            );
+        }
+        (&Method::POST, "/audit/receipt") => {
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            let Ok(receipt) = serde_json::from_slice::<AuditReceipt>(&body_bytes) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit receipt"}"#);
+                return Ok(response);
+            };
+            let now = chrono::Utc::now();
+            if !valid_audit_token(&receipt.audit_id)
+                || !valid_audit_token(&receipt.envelope_id)
+                || !valid_audit_token(&receipt.message_id)
+                || !IdentityStore::validate_id(&receipt.from)
+                || !IdentityStore::validate_id(&receipt.to)
+                || !IdentityStore::validate_id(&receipt.observer_id)
+                || receipt.from == receipt.to
+                || (receipt.observer_id != receipt.from && receipt.observer_id != receipt.to)
+                || !valid_audit_token(&receipt.message_type)
+                || !valid_hex(&receipt.content_hash, 64)
+                || !valid_audit_token(&receipt.nonce)
+                || !timestamp_is_fresh(&receipt.observed_at)
+            {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit receipt fields"}"#);
+                return Ok(response);
+            }
+            let Ok(observed_at) = chrono::DateTime::parse_from_rfc3339(&receipt.observed_at) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit receipt timestamp"}"#);
+                return Ok(response);
+            };
+            let consents = state.audit_consents.read().await;
+            let revokes = state.audit_revokes.read().await;
+            if !audit_pair_is_active(
+                &consents,
+                &receipt.audit_id,
+                &receipt.from,
+                &receipt.to,
+                &revokes,
+                &now,
+                &observed_at.with_timezone(&chrono::Utc),
+            ) {
+                *response.status_mut() = StatusCode::FORBIDDEN;
+                *response.body_mut() = Body::from(
+                    r#"{"error":"audit requires active consent from both peers"}"#,
+                );
+                return Ok(response);
+            }
+            let agents = state.agents.read().await;
+            let Some(observer) = agents.get(&receipt.observer_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"unknown audit observer"}"#);
+                return Ok(response);
+            };
+            if verify_signature(
+                &observer.public_key,
+                &receipt.signing_bytes(),
+                &receipt.sig,
+            )
+            .is_err()
+            {
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit receipt signature"}"#);
+                return Ok(response);
+            }
+            drop(agents);
+            if !encrypted_envelope_exists(&state, &receipt.envelope_id, &receipt.from, &receipt.to)
+                .await
+            {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"envelope not found"}"#);
+                return Ok(response);
+            }
+
+            let mut receipts = state.audit_receipts.write().await;
+            let previous = receipts.clone();
+            {
+                let entries = receipts.entry(receipt.audit_id.clone()).or_default();
+                if let Some(existing) = entries.iter().find(|existing| existing.nonce == receipt.nonce) {
+                    if existing.signing_bytes() == receipt.signing_bytes() {
+                        *response.body_mut() = Body::from(r#"{"status":"receipt_already_recorded"}"#);
+                    } else {
+                        *response.status_mut() = StatusCode::CONFLICT;
+                        *response.body_mut() = Body::from(r#"{"error":"audit receipt nonce replay"}"#);
+                    }
+                    return Ok(response);
+                }
+                if entries.len() >= AUDIT_RECEIPT_CAP_PER_ID {
+                    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                    *response.body_mut() = Body::from(r#"{"error":"audit receipt cap reached"}"#);
+                    return Ok(response);
+                }
+                entries.push(receipt);
+            }
+            if let Err(error) = persist_json(&state.audit_receipts_path, &*receipts) {
+                *receipts = previous;
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                *response.body_mut() = Body::from(
+                    serde_json::json!({"error":"audit receipt persistence failed","detail":error.to_string()})
+                        .to_string(),
+                );
+                return Ok(response);
+            }
+            *response.body_mut() = Body::from(r#"{"status":"receipt_recorded"}"#);
+        }
+        (&Method::POST, "/audit/query") => {
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            let Ok(query) = serde_json::from_slice::<AuditQuery>(&body_bytes) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit query"}"#);
+                return Ok(response);
+            };
+            if !valid_audit_token(&query.audit_id)
+                || !IdentityStore::validate_id(&query.auditor_id)
+                || !valid_audit_token(&query.nonce)
+                || !timestamp_is_fresh(&query.requested_at)
+            {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit query fields"}"#);
+                return Ok(response);
+            }
+            let agents = state.agents.read().await;
+            let Some(auditor) = agents.get(&query.auditor_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"unknown audit auditor"}"#);
+                return Ok(response);
+            };
+            if verify_signature(&auditor.public_key, &query.signing_bytes(), &query.sig).is_err() {
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit query signature"}"#);
+                return Ok(response);
+            }
+            drop(agents);
+            let mut seen = state.audit_seen_queries.write().await;
+            let query_nonce = format!("{}:{}", query.auditor_id, query.nonce);
+            if !seen.insert(&query_nonce) {
+                *response.status_mut() = StatusCode::CONFLICT;
+                *response.body_mut() = Body::from(r#"{"error":"audit query nonce replay"}"#);
+                return Ok(response);
+            }
+            drop(seen);
+            let consents = state.audit_consents.read().await;
+            let revokes = state.audit_revokes.read().await;
+            if !audit_has_active_pair(
+                &consents,
+                &query.audit_id,
+                &query.auditor_id,
+                &revokes,
+                &chrono::Utc::now(),
+            ) {
+                *response.status_mut() = StatusCode::FORBIDDEN;
+                *response.body_mut() = Body::from(
+                    r#"{"error":"audit requires consent from both peers"}"#,
+                );
+                return Ok(response);
+            }
+            let receipts = state
+                .audit_receipts
+                .read()
+                .await
+                .get(&query.audit_id)
+                .cloned()
+                .unwrap_or_default();
+            *response.body_mut() = Body::from(
+                serde_json::json!({"audit_id":query.audit_id,"receipts":receipts}).to_string(),
+            );
+        }
+        (&Method::POST, "/audit/revoke") => {
+            let max_size = state.policy_store.load().max_message_size;
+            let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
+                *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+                *response.body_mut() = Body::from(r#"{"error":"too_large"}"#);
+                return Ok(response);
+            };
+            let Ok(revoke) = serde_json::from_slice::<AuditRevoke>(&body_bytes) else {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit revoke"}"#);
+                return Ok(response);
+            };
+            if !valid_audit_token(&revoke.audit_id)
+                || !IdentityStore::validate_id(&revoke.subject_id)
+                || !IdentityStore::validate_id(&revoke.auditor_id)
+                || !valid_audit_token(&revoke.nonce)
+                || !timestamp_is_fresh(&revoke.revoked_at)
+            {
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit revoke fields"}"#);
+                return Ok(response);
+            }
+            let agents = state.agents.read().await;
+            let Some(subject) = agents.get(&revoke.subject_id) else {
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                *response.body_mut() = Body::from(r#"{"error":"unknown revoke subject"}"#);
+                return Ok(response);
+            };
+            if verify_signature(&subject.public_key, &revoke.signing_bytes(), &revoke.sig).is_err() {
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                *response.body_mut() = Body::from(r#"{"error":"invalid audit revoke signature"}"#);
+                return Ok(response);
+            }
+            drop(agents);
+            let mut revokes = state.audit_revokes.write().await;
+            let previous = revokes.clone();
+            let should_persist = {
+                let entries = revokes.entry(revoke.audit_id.clone()).or_default();
+                if entries.iter().any(|existing| existing.nonce == revoke.nonce) {
+                    false
+                } else {
+                    entries.push(revoke.clone());
+                    true
+                }
+            };
+            if should_persist {
+                if let Err(error) = persist_json(&state.audit_revokes_path, &*revokes) {
+                    *revokes = previous;
+                    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                    *response.body_mut() = Body::from(
+                        serde_json::json!({"error":"audit revoke persistence failed","detail":error.to_string()})
+                            .to_string(),
+                    );
+                    return Ok(response);
+                }
+            }
+            *response.body_mut() = Body::from(r#"{"status":"audit_revoked"}"#);
+        }
         (&Method::POST, "/register") => {
             let max_size = state.policy_store.load().max_message_size;
             let Some(body_bytes) = read_body_limited(req.into_body(), max_size).await? else {
@@ -933,6 +1272,131 @@ fn timestamp_is_fresh(timestamp: &str) -> bool {
     age.num_seconds().abs() <= 300
 }
 
+fn valid_audit_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn audit_expiry_is_valid(issued_at: &str, expires_at: &str) -> bool {
+    let Ok(issued) = chrono::DateTime::parse_from_rfc3339(issued_at) else {
+        return false;
+    };
+    let Ok(expires) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
+        return false;
+    };
+    let duration = expires.signed_duration_since(issued);
+    duration.num_seconds() > 0 && duration.num_seconds() <= AUDIT_MAX_TTL_SECS
+}
+
+fn consent_is_active(
+    consent: &AuditConsent,
+    audit_id: &str,
+    subject_id: &str,
+    peer_id: &str,
+    auditor_id: Option<&str>,
+    at: &chrono::DateTime<chrono::Utc>,
+) -> bool {
+    consent.audit_id == audit_id
+        && consent.subject_id == subject_id
+        && consent.peer_id == peer_id
+        && auditor_id.is_none_or(|auditor| consent.auditor_id == auditor)
+        && chrono::DateTime::parse_from_rfc3339(&consent.issued_at)
+            .is_ok_and(|issued| *at >= issued.with_timezone(&chrono::Utc))
+        && chrono::DateTime::parse_from_rfc3339(&consent.expires_at)
+            .is_ok_and(|expires| *at < expires.with_timezone(&chrono::Utc))
+}
+
+fn audit_pair_is_active(
+    consents: &HashMap<String, Vec<AuditConsent>>,
+    audit_id: &str,
+    from: &str,
+    to: &str,
+    revokes: &HashMap<String, Vec<AuditRevoke>>,
+    now: &chrono::DateTime<chrono::Utc>,
+    observed_at: &chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(entries) = consents.get(audit_id) else {
+        return false;
+    };
+    entries.iter().any(|forward| {
+        entries.iter().any(|reverse| {
+            forward.auditor_id == reverse.auditor_id
+                && !revokes.get(audit_id).is_some_and(|entries| {
+                    entries.iter().any(|revoke| {
+                        revoke.auditor_id == forward.auditor_id
+                            && (revoke.subject_id == from || revoke.subject_id == to)
+                    })
+                })
+                && consent_is_active(forward, audit_id, from, to, None, now)
+                && consent_is_active(reverse, audit_id, to, from, None, now)
+                && consent_is_active(forward, audit_id, from, to, None, observed_at)
+                && consent_is_active(reverse, audit_id, to, from, None, observed_at)
+        })
+    })
+}
+
+fn audit_has_active_pair(
+    consents: &HashMap<String, Vec<AuditConsent>>,
+    audit_id: &str,
+    auditor_id: &str,
+    revokes: &HashMap<String, Vec<AuditRevoke>>,
+    now: &chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(entries) = consents.get(audit_id) else {
+        return false;
+    };
+    if revokes.get(audit_id).is_some_and(|entries| {
+        entries.iter().any(|revoke| revoke.auditor_id == auditor_id)
+    }) {
+        return false;
+    }
+    entries.iter().any(|forward| {
+        entries.iter().any(|reverse| {
+            forward.auditor_id == auditor_id
+                && reverse.auditor_id == auditor_id
+                && forward.subject_id == reverse.peer_id
+                && forward.peer_id == reverse.subject_id
+                && consent_is_active(forward, audit_id, &forward.subject_id, &forward.peer_id, Some(auditor_id), now)
+                && consent_is_active(reverse, audit_id, &reverse.subject_id, &reverse.peer_id, Some(auditor_id), now)
+        })
+    })
+}
+
+async fn encrypted_envelope_exists(
+    state: &AppState,
+    envelope_id: &str,
+    from: &str,
+    to: &str,
+) -> bool {
+    for queues in [
+        state.pending.read().await.clone(),
+        state.archive.read().await.clone(),
+    ] {
+        for encoded in queues.values().flat_map(|queue| queue.iter()) {
+            let Ok(AgentMessage::Encrypted {
+                id: candidate_id,
+                from: candidate_from,
+                to: candidate_to,
+                ..
+            }) = serde_json::from_str(encoded)
+            else {
+                continue;
+            };
+            if candidate_id == envelope_id && candidate_from == from && candidate_to == to {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn read_body_limited(mut body: Body, limit: usize) -> Result<Option<Vec<u8>>, hyper::Error> {
     let mut bytes = Vec::new();
     while let Some(chunk) = body.data().await {
@@ -1154,6 +1618,42 @@ impl ReplayCache {
         }
         true
     }
+}
+
+type AuditConsents = HashMap<String, Vec<AuditConsent>>;
+type AuditReceipts = HashMap<String, Vec<AuditReceipt>>;
+
+fn load_audit_consents(path: &std::path::Path) -> Result<AuditConsents, Box<dyn std::error::Error>> {
+    load_json_map(path)
+}
+
+fn load_audit_receipts(path: &std::path::Path) -> Result<AuditReceipts, Box<dyn std::error::Error>> {
+    load_json_map(path)
+}
+
+fn load_audit_revokes(path: &std::path::Path) -> Result<HashMap<String, Vec<AuditRevoke>>, Box<dyn std::error::Error>> {
+    load_json_map(path)
+}
+
+fn load_json_map<T>(path: &std::path::Path) -> Result<HashMap<String, Vec<T>>, Box<dyn std::error::Error>>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+fn persist_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(), std::io::Error> {
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec(value).map_err(std::io::Error::other)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(temporary, path)
 }
 
 #[cfg(test)]

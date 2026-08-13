@@ -114,6 +114,50 @@ fn inbox(home: &Path, relay: &str, id: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn enable_audit(
+    home: &Path,
+    relay: &str,
+    id: &str,
+    peer: &str,
+    auditor: &str,
+    audit_id: &str,
+) {
+    run(
+        home,
+        &[
+            "audit",
+            "enable",
+            "--relay",
+            relay,
+            "--id",
+            id,
+            "--peer",
+            peer,
+            "--auditor",
+            auditor,
+            "--audit-id",
+            audit_id,
+        ],
+    );
+}
+
+fn audit_receipts(home: &Path, relay: &str, auditor: &str, audit_id: &str) -> String {
+    let output = run(
+        home,
+        &[
+            "audit",
+            "receipts",
+            "--relay",
+            relay,
+            "--id",
+            auditor,
+            "--audit-id",
+            audit_id,
+        ],
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[test]
 fn twelve_agents_deliver_ack_and_survive_relay_restart() {
     let home = temp_home();
@@ -236,6 +280,120 @@ fn a2a_challenge_prove_verify_flow() {
         !replay.status.success(),
         "replayed challenge must be rejected"
     );
+
+    server.kill().ok();
+    server.wait().ok();
+    fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn audit_requires_both_consents_and_stores_hashes_only() {
+    let home = temp_home();
+    let state = home.join("relay-state");
+    let alice = create_identity(&home, 0);
+    let bob = create_identity(&home, 1);
+    let auditor = create_identity(&home, 2);
+    let audit_id = "audit-e2e";
+
+    let addr = free_addr();
+    let relay = format!("http://{addr}");
+    let mut server = start_relay(&home, &state, &addr);
+    register_all(&home, &relay, &[alice.clone(), bob.clone(), auditor.clone()]);
+
+    enable_audit(&home, &relay, &alice, &bob, &auditor, audit_id);
+    enable_audit(&home, &relay, &bob, &alice, &auditor, audit_id);
+
+    let secret = "audit payload must stay at endpoints";
+    run(
+        &home,
+        &[
+            "send",
+            "--relay",
+            &relay,
+            "--from",
+            &alice,
+            "--to",
+            &bob,
+            "--message",
+            secret,
+            "--audit-id",
+            audit_id,
+        ],
+    );
+    let delivered = run(
+        &home,
+        &[
+            "inbox",
+            "--relay",
+            &relay,
+            "--id",
+            &bob,
+            "--idle-ms",
+            "150",
+            "--audit-id",
+            audit_id,
+        ],
+    );
+    assert!(String::from_utf8_lossy(&delivered.stdout).contains(secret));
+
+    let receipts = audit_receipts(&home, &relay, &auditor, audit_id);
+    assert!(receipts.contains("\"receipts\""));
+    assert!(receipts.contains(&format!("\"observer_id\": \"{}\"", alice)));
+    assert!(receipts.contains(&format!("\"observer_id\": \"{}\"", bob)));
+    assert!(!receipts.contains(secret));
+    let receipt_json: serde_json::Value = serde_json::from_str(&receipts).unwrap();
+    let receipt_rows = receipt_json["receipts"].as_array().unwrap();
+    assert_eq!(receipt_rows.len(), 2);
+    assert_eq!(receipt_rows[0]["content_hash"], receipt_rows[1]["content_hash"]);
+    let audit_file = fs::read_to_string(state.join("audit-receipts.json")).unwrap();
+    assert!(!audit_file.contains(secret));
+
+    let unauthorized = Command::new(binary())
+        .args([
+            "audit",
+            "receipts",
+            "--relay",
+            &relay,
+            "--id",
+            &alice,
+            "--audit-id",
+            audit_id,
+        ])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!unauthorized.status.success(), "non-auditor query must fail");
+
+    run(
+        &home,
+        &[
+            "audit",
+            "revoke",
+            "--relay",
+            &relay,
+            "--id",
+            &alice,
+            "--auditor",
+            &auditor,
+            "--audit-id",
+            audit_id,
+        ],
+    );
+    let revoked = Command::new(binary())
+        .args([
+            "audit",
+            "receipts",
+            "--relay",
+            &relay,
+            "--id",
+            &auditor,
+            "--audit-id",
+            audit_id,
+        ])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!revoked.status.success(), "revoked audit must not be queryable");
 
     server.kill().ok();
     server.wait().ok();

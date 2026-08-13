@@ -42,6 +42,47 @@ wire send --relay http://RELAY:9741 \
 listesinde görünmesin diye argv yerine stdin ile (`ingest --file -`) aktarılır.
 Alıcıdaki `listen --mnemonics` de gelen ontology share'larını aynı adaptörle yazar.
 
+## İzinli audit mode (V1)
+
+Audit varsayılan olarak kapalıdır ve relay plaintext görmez. Belirli bir
+konuşma için iki peer da aynı `audit_id` altında, aynı auditor kimliğine kısa
+süreli consent vermelidir:
+
+```sh
+wire audit enable --relay http://RELAY:9741 \
+  --id SENDER_ID --peer RECEIVER_ID --auditor AUDITOR_ID \
+  --audit-id AUDIT_ID --ttl-secs 3600
+
+wire audit enable --relay http://RELAY:9741 \
+  --id RECEIVER_ID --peer SENDER_ID --auditor AUDITOR_ID \
+  --audit-id AUDIT_ID --ttl-secs 3600
+```
+
+Mesaj yollarında `--audit-id AUDIT_ID` verildiğinde sender ve receiver, iç
+mesajın SHA-256 hash'i ile tür/zaman/kimlik metadata'sını imzalı receipt olarak
+relay'e yollar. Relay yalnız bu receipt'leri saklar; plaintext veya Noise key
+almaz. Auditor kendi kimliğiyle receipt'leri sorgular:
+
+```sh
+wire audit receipts --relay http://RELAY:9741 \
+  --id AUDITOR_ID --audit-id AUDIT_ID
+```
+
+Taraflardan biri consent'i geri çekebilir:
+
+```sh
+wire audit revoke --relay http://RELAY:9741 \
+  --id SENDER_ID --auditor AUDITOR_ID --audit-id AUDIT_ID
+```
+
+Geri çekme yeni receipt ve sorguları durdurur; daha önce yazılmış receipt'leri
+silmez.
+
+Receipt iki uçtan da gelirse aynı şifreli mesajın iki endpoint tarafından
+gözlendiği ve içeriğin hash'inin eşleştiği doğrulanabilir. Hash içeriği geri
+getirmez; plaintext audit V1 kapsamına alınmamıştır. Consent kısa ömürlüdür,
+imzalıdır ve aynı nonce ikinci kez kabul edilmez.
+
 ## Güvenlik sınırı
 
 - Kayıt Ed25519 private-key possession proof ister. Relay aynı agent ID için ilk

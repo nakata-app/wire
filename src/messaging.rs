@@ -94,6 +94,115 @@ pub enum ShareType {
     Preference,
 }
 
+/// A short-lived, two-party consent grant for metadata/hash auditing.
+/// The relay accepts audit data only after both subject peers have signed
+/// matching grants for the same auditor and audit id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditConsent {
+    pub audit_id: String,
+    pub subject_id: String,
+    pub peer_id: String,
+    pub auditor_id: String,
+    pub issued_at: String,
+    pub expires_at: String,
+    pub nonce: String,
+    pub sig: String,
+}
+
+impl AuditConsent {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "audit-consent:{}:{}:{}:{}:{}:{}:{}",
+            self.audit_id,
+            self.subject_id,
+            self.peer_id,
+            self.auditor_id,
+            self.issued_at,
+            self.expires_at,
+            self.nonce,
+        )
+        .into_bytes()
+    }
+}
+
+/// A signed observation made by one endpoint. The content hash is computed
+/// over the signed inner message; plaintext never leaves the endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditReceipt {
+    pub audit_id: String,
+    pub envelope_id: String,
+    pub message_id: String,
+    pub from: String,
+    pub to: String,
+    pub message_type: String,
+    pub content_hash: String,
+    pub observed_at: String,
+    pub observer_id: String,
+    pub nonce: String,
+    pub sig: String,
+}
+
+impl AuditReceipt {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "audit-receipt:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            self.audit_id,
+            self.envelope_id,
+            self.message_id,
+            self.from,
+            self.to,
+            self.message_type,
+            self.content_hash,
+            self.observed_at,
+            self.observer_id,
+            self.nonce,
+        )
+        .into_bytes()
+    }
+}
+
+/// A signed read request from the explicitly consented auditor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditQuery {
+    pub audit_id: String,
+    pub auditor_id: String,
+    pub requested_at: String,
+    pub nonce: String,
+    pub sig: String,
+}
+
+impl AuditQuery {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "audit-query:{}:{}:{}:{}",
+            self.audit_id, self.auditor_id, self.requested_at, self.nonce
+        )
+        .into_bytes()
+    }
+}
+
+/// A signed one-sided revoke. Either conversation peer can stop future audit
+/// receipts and queries; historical receipts remain for audit integrity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditRevoke {
+    pub audit_id: String,
+    pub subject_id: String,
+    pub auditor_id: String,
+    pub revoked_at: String,
+    pub nonce: String,
+    pub sig: String,
+}
+
+impl AuditRevoke {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "audit-revoke:{}:{}:{}:{}:{}",
+            self.audit_id, self.subject_id, self.auditor_id, self.revoked_at, self.nonce
+        )
+        .into_bytes()
+    }
+}
+
 /// A structural task part carried inside a signed message, resembling the A2A
 /// Part model. `payload` stays as the legacy field; this field is carried in
 /// the same message. Only used in internal messages (inside the Noise
