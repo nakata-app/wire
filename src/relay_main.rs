@@ -80,8 +80,12 @@ enum WsPush {
 
 struct AppState {
     agents: RwLock<HashMap<String, AgentState>>,
-    /// Connected WebSocket clients: agent_id -> list of senders
-    ws_clients: RwLock<HashMap<String, WsSender>>,
+    /// Connected WebSocket clients: agent_id -> bagli dinleyiciler. Ayni id
+    /// icin birden cok baglanti olabilir (svelka TUI kendi `wire listen`'i +
+    /// wire-mcp arka plan dinleyicisi); ilk (aktif) baglanti mesajlari alir,
+    /// aktif olan dusunce siradaki devralir, boylece peer yanlislikla offline
+    /// gorunmez. Vec her zaman en az 1 oge icerir (bosalan key silinir).
+    ws_clients: RwLock<HashMap<String, Vec<WsSender>>>,
     /// Canli durum (pi-intercom tarzi): agent_id -> "idle" | "thinking" | "tool:<name>"
     /// Display metadata'dir, auth degil. Register imza formatini bozmamak icin
     /// ayri map'te tutulur; /status POST ile guncellenir, /agents'ta birlestirilir.
@@ -239,7 +243,9 @@ fn try_send_ws(sender: &WsSender, msg: &serde_json::Value) -> WsPush {
 
 async fn push_via_ws(state: &AppState, target: &str, msg: &serde_json::Value) -> WsPush {
     let clients = state.ws_clients.read().await;
-    if let Some(sender) = clients.get(target) {
+    // Ayni id'nin birden cok baglantisi varsa YALNIZ ilk (aktif) olana ilet;
+    // tek teslimat korunur (iki dinleyici ayni mesaji iki kez almasin).
+    if let Some(sender) = clients.get(target).and_then(|senders| senders.first()) {
         try_send_ws(sender, msg)
     } else {
         WsPush::Offline
@@ -1158,7 +1164,10 @@ mod tests {
     async fn disconnect_removes_the_current_websocket_client() {
         let clients = RwLock::new(HashMap::new());
         let (sender, _receiver) = mpsc::channel(1);
-        clients.write().await.insert("codex".into(), sender.clone());
+        clients
+            .write()
+            .await
+            .insert("codex".into(), vec![sender.clone()]);
 
         assert!(remove_ws_client_if_current(&clients, "codex", &sender).await);
         assert!(!clients.read().await.contains_key("codex"));
@@ -1169,16 +1178,51 @@ mod tests {
         let clients = RwLock::new(HashMap::new());
         let (stale_sender, _stale_receiver) = mpsc::channel(1);
         let (current_sender, _current_receiver) = mpsc::channel(1);
+        // stale_sender listede YOK; o baglantinin kapanmasi aktif olani etkilemez.
         clients
             .write()
             .await
-            .insert("codex".into(), current_sender.clone());
+            .insert("codex".into(), vec![current_sender.clone()]);
 
         assert!(!remove_ws_client_if_current(&clients, "codex", &stale_sender).await);
         let clients = clients.read().await;
         assert!(clients
             .get("codex")
-            .is_some_and(|sender| sender.same_channel(&current_sender)));
+            .is_some_and(|senders| senders.first().is_some_and(|s| s.same_channel(&current_sender))));
+    }
+
+    #[tokio::test]
+    async fn active_connection_disconnect_promotes_the_surviving_connection() {
+        // Raport edilen bug: ayni id icin 2+ dinleyici varken aktif olan
+        // (map'teki son) baglanti dusunce peer offline gorunuyordu; hayatta
+        // kalan baglanti asla tekrar aktif edilmiyordu. Artik siradaki devralir.
+        let clients = RwLock::new(HashMap::new());
+        let (active_sender, _active_receiver) = mpsc::channel(1);
+        let (survivor_sender, _survivor_receiver) = mpsc::channel(1);
+        clients.write().await.insert(
+            "codex".into(),
+            vec![active_sender.clone(), survivor_sender.clone()],
+        );
+
+        assert!(remove_ws_client_if_current(&clients, "codex", &active_sender).await);
+        let clients = clients.read().await;
+        // Peer online kalmaya devam eder: hayatta kalan baglanti yeni aktif.
+        assert!(clients
+            .get("codex")
+            .is_some_and(|senders| senders.first().is_some_and(|s| s.same_channel(&survivor_sender))));
+    }
+
+    #[tokio::test]
+    async fn last_connection_disconnect_removes_the_agent() {
+        let clients = RwLock::new(HashMap::new());
+        let (sender, _receiver) = mpsc::channel(1);
+        clients
+            .write()
+            .await
+            .insert("codex".into(), vec![sender.clone()]);
+
+        assert!(remove_ws_client_if_current(&clients, "codex", &sender).await);
+        assert!(!clients.read().await.contains_key("codex"));
     }
 
     #[test]
@@ -1404,20 +1448,23 @@ mod tests {
 }
 
 async fn remove_ws_client_if_current(
-    clients: &RwLock<HashMap<String, WsSender>>,
+    clients: &RwLock<HashMap<String, Vec<WsSender>>>,
     agent_id: &str,
     connection: &WsSender,
 ) -> bool {
     let mut clients = clients.write().await;
-    if clients
-        .get(agent_id)
-        .is_some_and(|sender| sender.same_channel(connection))
-    {
+    let Some(senders) = clients.get_mut(agent_id) else {
+        return false;
+    };
+    let before = senders.len();
+    senders.retain(|sender| !sender.same_channel(connection));
+    let removed = senders.len() < before;
+    // Ayni id'nin hayatta kalan baska baglantisi varsa key durur ve peer
+    // online kalmaya devam eder; yoksa key silinir (offline).
+    if senders.is_empty() {
         clients.remove(agent_id);
-        true
-    } else {
-        false
     }
+    removed
 }
 
 async fn handle_ws_connection(
@@ -1429,16 +1476,26 @@ async fn handle_ws_connection(
     let (tx, mut rx) = mpsc::channel::<String>(WS_CHANNEL_CAPACITY);
     {
         let mut clients = state.ws_clients.write().await;
-        clients.insert(agent_id.to_string(), tx.clone());
+        clients.entry(agent_id.to_string()).or_default().push(tx.clone());
         // New connection = fresh presence: drop any stale live status
         // ("thinking"/"tool:..." from a previous connection), so a reconnected
         // agent never shows a state its current connection never set.
         state.statuses.write().await.remove(agent_id);
     }
-    if let Some(queued) = state.pending.read().await.get(agent_id).cloned() {
-        for message in queued {
-            if tx.try_send(message).is_err() {
-                break;
+    // Bekleyen kuyrugu YALNIZ aktif (ilk) baglanti bosaltir: ayni id'nin ikinci
+    // dinleyicisi (wire-mcp) da pending'i bosaltirsa mesaj iki kez iletilir.
+    {
+        let clients = state.ws_clients.read().await;
+        let is_active = clients.get(agent_id).is_some_and(|senders| {
+            senders.first().is_some_and(|first| first.same_channel(&tx))
+        });
+        if is_active {
+            if let Some(queued) = state.pending.read().await.get(agent_id).cloned() {
+                for message in queued {
+                    if tx.try_send(message).is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
