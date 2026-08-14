@@ -30,6 +30,8 @@ pub enum IdentityError {
     NotFound(PathBuf),
     #[error("Invalid key format")]
     InvalidKey,
+    #[error("Invalid hostname")]
+    InvalidHostname,
 }
 
 pub struct IdentityStore {
@@ -162,6 +164,21 @@ impl IdentityStore {
         let signing_key = SigningKey::from_bytes(&secret_arr);
 
         Ok((identity, signing_key))
+    }
+
+    pub fn rename(&self, id: &str, hostname: &str) -> Result<AgentIdentity, IdentityError> {
+        let hostname = hostname.trim();
+        if hostname.is_empty() || hostname.len() > 253 || hostname.chars().any(|c| c.is_control()) {
+            return Err(IdentityError::InvalidHostname);
+        }
+        let identity_path = self.dir.join(format!("{id}.json"));
+        let (mut identity, _) = self.load(id)?;
+        identity.hostname = hostname.to_string();
+        let json = serde_json::to_string_pretty(&identity)?;
+        let temporary = self.dir.join(format!("{id}.json.tmp-{}", Uuid::now_v7()));
+        fs::write(&temporary, json)?;
+        fs::rename(temporary, identity_path)?;
+        Ok(identity)
     }
 
     /// List all local identities.
@@ -307,6 +324,21 @@ mod tests {
         let (sig_hex, pk_hex) = sign_message(&sk, msg);
         verify_signature(&pk_hex, msg, &sig_hex).unwrap();
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rename_identity_preserves_keys() {
+        let dir = std::env::temp_dir().join(format!("svelka-test-rn-{}", uuid::Uuid::now_v7()));
+        let store = IdentityStore::with_dir(dir.clone()).unwrap();
+        let created = store.create("old-name").unwrap();
+        let before = store.load(&created.id).unwrap().1.to_bytes();
+        let renamed = store.rename(&created.id, "new-name").unwrap();
+        assert_eq!(renamed.hostname, "new-name");
+        let (loaded, _) = store.load(&created.id).unwrap();
+        assert_eq!(loaded.hostname, "new-name");
+        assert_eq!(store.load(&created.id).unwrap().1.to_bytes(), before);
+        assert!(store.rename(&created.id, "").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

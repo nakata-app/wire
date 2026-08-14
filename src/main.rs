@@ -9,6 +9,7 @@ mod relay;
 use base64ct::{Base64, Encoding};
 use clap::{Parser, Subcommand};
 use colored::*;
+use std::collections::HashMap;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use identity::IdentityStore;
@@ -35,6 +36,12 @@ enum Commands {
         id: Option<String>,
     },
     List,
+    Rename {
+        #[arg(short, long)]
+        id: String,
+        #[arg(long)]
+        hostname: String,
+    },
     Register {
         #[arg(short, long, default_value = "http://127.0.0.1:9741")]
         relay: String,
@@ -271,6 +278,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{} @ {}", id.id, id.hostname);
             }
         }
+        Commands::Rename { id, hostname } => {
+            let store = IdentityStore::new()?;
+            let identity = store.rename(&id, &hostname)?;
+            println!("Renamed: {} @ {}", identity.id, identity.hostname);
+        }
         Commands::Register { relay, id } => {
             let (agent, signing_key) = IdentityStore::new()?.load(&id)?;
             let last_seen = chrono::Utc::now().to_rfc3339();
@@ -284,6 +296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .json(&serde_json::json!({
                     "id": agent.id,
                     "hostname": agent.hostname,
+                    "client": "wire",
                     "public_key": agent.public_key,
                     "noise_public_key": agent.noise_public_key,
                     "last_seen": last_seen,
@@ -470,6 +483,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(format!("discovery failed: {}", response.status()).into());
             }
             let agents: Vec<serde_json::Value> = response.json().await?;
+            let mut hostname_counts = HashMap::new();
+            for agent in &agents {
+                if let Some(hostname) = agent.get("hostname").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                    *hostname_counts.entry(hostname.to_string()).or_insert(0usize) += 1;
+                }
+            }
             for agent in agents {
                 let status = agent
                     .get("status")
@@ -483,9 +502,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .get("hostname")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                // Hostname kaydedilmemis peer'lar icin anlasilir isim: peer:<id6>.
+                // Isim yoksa ayirt edilebilir Wire peer adi kullan.
                 let name = if hostname.is_empty() {
-                    format!("peer:{}", &id[..id.len().min(6)])
+                    format!("hermes-{}", &id[..id.len().min(8)])
+                } else if hostname_counts.get(hostname).copied().unwrap_or(0) > 1 {
+                    format!("{}-{}", hostname, &id[..id.len().min(8)])
                 } else {
                     hostname.to_string()
                 };

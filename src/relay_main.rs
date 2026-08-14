@@ -27,6 +27,8 @@ pub struct RelayArgs {
 struct AgentState {
     id: String,
     hostname: String,
+    #[serde(default)]
+    client: String,
     public_key: String,
     noise_public_key: String,
     last_seen: String,
@@ -167,6 +169,7 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
             AgentState {
                 id: id.clone(),
                 hostname: String::new(),
+                client: String::new(),
                 public_key: public_key.clone(),
                 noise_public_key: noise_public_key.clone(),
                 last_seen: String::new(),
@@ -425,10 +428,29 @@ async fn handle_request(
             let online_only = params.get("online").map(|v| v == "true").unwrap_or(false);
             let capability = params.get("capability").cloned().unwrap_or_default();
             let skill = params.get("skill").cloned().unwrap_or_default();
-            let list: Vec<serde_json::Value> = agents
-                .values()
-                .filter(|a| !online_only || clients.contains_key(&a.id))
-                .filter(|a| card_matches(cards.get(&a.id), &capability, &skill))
+            let mut canonical: HashMap<String, &AgentState> = HashMap::new();
+            for agent in agents.values() {
+                if online_only && !clients.contains_key(&agent.id) {
+                    continue;
+                }
+                if !card_matches(cards.get(&agent.id), &capability, &skill) {
+                    continue;
+                }
+                let key = if agent.public_key.is_empty() {
+                    format!("id:{}", agent.id)
+                } else {
+                    format!("pk:{}", agent.public_key)
+                };
+                let replace = canonical.get(&key).is_none_or(|current| {
+                    clients.contains_key(&agent.id) && !clients.contains_key(&current.id)
+                        || agent.last_seen > current.last_seen
+                });
+                if replace {
+                    canonical.insert(key, agent);
+                }
+            }
+            let list: Vec<serde_json::Value> = canonical
+                .into_values()
                 .map(|a| {
                     let status = if clients.contains_key(&a.id) { "online" } else { "offline" };
                     // Canli durum: online ise statuses map'inden idle/thinking/tool:<name>
@@ -440,6 +462,7 @@ async fn handle_request(
                     let mut agent_json = serde_json::json!({
                         "id": a.id,
                         "hostname": a.hostname,
+                        "client": a.client,
                         "public_key": a.public_key,
                         "noise_public_key": a.noise_public_key,
                         "last_seen": a.last_seen,
