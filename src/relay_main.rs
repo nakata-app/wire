@@ -95,6 +95,7 @@ struct AppState {
     /// Display metadata'dir, auth degil. Register imza formatini bozmamak icin
     /// ayri map'te tutulur; /status POST ile guncellenir, /agents'ta birlestirilir.
     statuses: RwLock<HashMap<String, String>>,
+    status_updated_at: RwLock<HashMap<String, chrono::DateTime<chrono::Utc>>>,
     /// A2A AgentCard metadata: agent_id -> card JSON. POST /card ile imzali
     /// yayinlanir; GET /agents?capability=&skill= filtrelerinde ve /agents
     /// ciktisina merge edilir.
@@ -181,6 +182,7 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
         agents: RwLock::new(initial_agents),
         ws_clients: RwLock::new(HashMap::new()),
         statuses: RwLock::new(HashMap::new()),
+        status_updated_at: RwLock::new(HashMap::new()),
         cards: RwLock::new(cards),
         cards_path,
         limiter: RwLock::new(RateLimiter::new()),
@@ -419,6 +421,7 @@ async fn handle_request(
             let agents = state.agents.read().await;
             let clients = state.ws_clients.read().await;
             let statuses = state.statuses.read().await;
+            let status_updated_at = state.status_updated_at.read().await;
             let cards = state.cards.read().await;
             let query = req.uri().query().unwrap_or("");
             let params: HashMap<String, String> =
@@ -459,6 +462,10 @@ async fn handle_request(
                     } else {
                         String::new()
                     };
+                    let responsive = status == "online"
+                        && status_updated_at.get(&a.id).is_some_and(|at| {
+                            chrono::Utc::now().signed_duration_since(*at).num_seconds() <= 90
+                        });
                     let mut agent_json = serde_json::json!({
                         "id": a.id,
                         "hostname": a.hostname,
@@ -467,6 +474,7 @@ async fn handle_request(
                         "noise_public_key": a.noise_public_key,
                         "last_seen": a.last_seen,
                         "status": status,
+                        "responsive": responsive,
                         "live": live,
                     });
                     // A2A card alanlari varsa merge et; yoksa temel alanlar yeterli.
@@ -643,6 +651,7 @@ async fn handle_request(
                     return Ok(response);
                 }
                 state.statuses.write().await.insert(id.to_string(), status.to_string());
+                state.status_updated_at.write().await.insert(id.to_string(), chrono::Utc::now());
                 *response.body_mut() = Body::from(r#"{"status":"ok"}"#);
             } else {
                 *response.status_mut() = StatusCode::BAD_REQUEST;
@@ -2004,6 +2013,7 @@ async fn handle_ws_connection(
         // ("thinking"/"tool:..." from a previous connection), so a reconnected
         // agent never shows a state its current connection never set.
         state.statuses.write().await.remove(agent_id);
+        state.status_updated_at.write().await.remove(agent_id);
     }
     // Bekleyen kuyrugu YALNIZ aktif (ilk) baglanti bosaltir: ayni id'nin ikinci
     // dinleyicisi (wire-mcp) da pending'i bosaltirsa mesaj iki kez iletilir.
@@ -2088,6 +2098,7 @@ async fn handle_ws_connection(
     // clear the stale status so /agents shows an empty live field for it.
     if !state.ws_clients.read().await.contains_key(agent_id) {
         state.statuses.write().await.remove(agent_id);
+        state.status_updated_at.write().await.remove(agent_id);
     }
     println!("WS disconnected: {agent_id}");
 }
