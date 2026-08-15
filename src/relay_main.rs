@@ -1205,10 +1205,12 @@ async fn handle_request(
                 };
                 let msg = serde_json::to_value(&signed_message).unwrap_or_default();
 
-                // Policy check
+                // Policy check. Replies use the sender/recipient pair as the
+                // limiter key, so one receiver can answer each distinct asker.
                 {
                     let mut limiter = state.limiter.write().await;
-                    match state.policy_store.check(sender, body_len, &mut limiter) {
+                    let rate_key = to.map(|target| format!("{sender}:{target}")).unwrap_or_else(|| sender.to_string());
+                    match state.policy_store.check_with_rate_key(sender, &rate_key, body_len, &mut limiter) {
                         PolicyDecision::Deny(reason) => {
                             *response.status_mut() = StatusCode::FORBIDDEN;
                             *response.body_mut() = Body::from(
@@ -1757,6 +1759,64 @@ mod tests {
         assert!(!clients.read().await.contains_key("codex"));
     }
 
+    #[tokio::test]
+    async fn disconnect_removes_agent_record_when_last_connection_drops() {
+        // Ghost birikim regresyonu: son WS baglantisi dusunce /agents'taki
+        // agent kaydi da silinmeli; yoksa her kapanan peer relay'de kalici
+        // ghost olarak birikir (464 kayitlik backlog'un sebebi buydu).
+        let state = AppState {
+            agents: RwLock::new(HashMap::new()),
+            ws_clients: RwLock::new(HashMap::new()),
+            statuses: RwLock::new(HashMap::new()),
+            status_updated_at: RwLock::new(HashMap::new()),
+            cards: RwLock::new(HashMap::new()),
+            cards_path: std::path::PathBuf::new(),
+            limiter: RwLock::new(RateLimiter::new()),
+            policy_store: PolicyStore::new(),
+            seen_messages: RwLock::new(ReplayCache::new(100)),
+            pending: RwLock::new(HashMap::new()),
+            pending_path: std::path::PathBuf::new(),
+            archive: RwLock::new(HashMap::new()),
+            archive_path: std::path::PathBuf::new(),
+            audit_consents: RwLock::new(HashMap::new()),
+            audit_consents_path: std::path::PathBuf::new(),
+            audit_receipts: RwLock::new(HashMap::new()),
+            audit_receipts_path: std::path::PathBuf::new(),
+            audit_revokes: RwLock::new(HashMap::new()),
+            audit_revokes_path: std::path::PathBuf::new(),
+            audit_seen_queries: RwLock::new(ReplayCache::new(100)),
+            pins: RwLock::new(HashMap::new()),
+            pins_path: std::path::PathBuf::new(),
+            ws_proofs: RwLock::new(ReplayCache::new(100)),
+            auth_challenges: RwLock::new(HashMap::new()),
+            auth_proofs: RwLock::new(HashMap::new()),
+        };
+        // Agent kayitli + tek baglantili WS var.
+        state.agents.write().await.insert(
+            "codex".into(),
+            AgentState {
+                id: "codex".into(),
+                hostname: String::new(),
+                client: String::new(),
+                public_key: String::new(),
+                noise_public_key: String::new(),
+                last_seen: String::new(),
+                sig: String::new(),
+            },
+        );
+        let (sender, _receiver) = mpsc::channel(1);
+        state
+            .ws_clients
+            .write()
+            .await
+            .insert("codex".into(), vec![sender.clone()]);
+
+        // Son baglanti dusuyor: ws_clients VE agents temizlenmeli.
+        cleanup_ws_disconnect(&state, "codex", &sender).await;
+        assert!(!state.ws_clients.read().await.contains_key("codex"));
+        assert!(!state.agents.read().await.contains_key("codex"));
+    }
+
     #[test]
     fn replay_cache_is_bounded_and_rejects_duplicates() {
         let mut cache = ReplayCache::new(2);
@@ -2093,14 +2153,43 @@ async fn handle_ws_connection(
     }
 
     // Cleanup on disconnect
-    remove_ws_client_if_current(&state.ws_clients, agent_id, &tx).await;
+    cleanup_ws_disconnect(&state, agent_id, &tx).await;
+    println!("WS disconnected: {agent_id}");
+}
+
+/// Pinned kimlikler kalıcı kayıttır: restart'ta pins'ten restore edilirler ve
+/// sadece "canlı değil" olarak işaretlenirler. WS bağlantısının kopması onları
+/// state.agents'tan SİLMEZ, aksi halde kimlik yeniden register edilene kadar
+/// send/inbox/listen 401 ("unauthorized") döner. Ghost backlog koruması yalnızca
+/// pin'li olmayan geçici kimlikler için geçerlidir.
+
+/// Disconnect cleanup shared by the WS handler and tests: drop the current
+/// connection and, when it was the last one, clear the agent's live status
+/// AND remove the agent record itself. The record removal is what prevents
+/// ghost backlog (every exited peer used to stay in /agents forever); pinned
+/// identities are restored from `pins` on restart, a live peer re-registers
+/// on its next connect.
+async fn cleanup_ws_disconnect(
+    state: &AppState,
+    agent_id: &str,
+    connection: &WsSender,
+) {
+    remove_ws_client_if_current(&state.ws_clients, agent_id, connection).await;
     // Offline = no live status. If this was still the current connection,
     // clear the stale status so /agents shows an empty live field for it.
     if !state.ws_clients.read().await.contains_key(agent_id) {
         state.statuses.write().await.remove(agent_id);
         state.status_updated_at.write().await.remove(agent_id);
+        // Pinned kimlik kalicidir: WS kopusu agent kaydini SİLMEZ, sadece
+        // canlilik durumunu temizler. Silinirse kimlik re-register edilene
+        // kadar send/inbox/listen 401 doner (relay calismaya devam ederken
+        // pin'den geri yuklenmez, yalnizca restart'ta yuklenir). Ghost
+        // backlog korumasi pin'siz gecici kimlikler icin gecerlidir.
+        let pinned = state.pins.read().await.contains_key(agent_id);
+        if !pinned {
+            state.agents.write().await.remove(agent_id);
+        }
     }
-    println!("WS disconnected: {agent_id}");
 }
 
 type PendingQueues = HashMap<String, VecDeque<String>>;

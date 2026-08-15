@@ -97,6 +97,18 @@ impl PolicyStore {
         message_size: usize,
         limiter: &mut RateLimiter,
     ) -> PolicyDecision {
+        self.check_with_rate_key(sender, sender, message_size, limiter)
+    }
+
+    /// Checks sender policy while rate-limiting each sender/recipient pair.
+    /// Replies to multiple peers must not consume one global sender bucket.
+    pub fn check_with_rate_key(
+        &self,
+        sender: &str,
+        rate_key: &str,
+        message_size: usize,
+        limiter: &mut RateLimiter,
+    ) -> PolicyDecision {
         let policy = self.load();
 
         // Deny list takes priority
@@ -115,12 +127,12 @@ impl PolicyStore {
         }
 
         // Circuit breaker check
-        if limiter.is_circuit_open(sender, policy.rate_limit_per_min) {
+        if limiter.is_circuit_open(rate_key, policy.rate_limit_per_min) {
             return PolicyDecision::CircuitOpen;
         }
 
         // Rate limit check
-        if !limiter.check(sender, policy.rate_limit_per_min) {
+        if !limiter.check(rate_key, policy.rate_limit_per_min) {
             return PolicyDecision::RateLimited;
         }
 
