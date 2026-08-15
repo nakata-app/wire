@@ -784,6 +784,17 @@ async fn receive_messages(
                 )?;
             }
         }
+        if let AgentMessage::Ask { id: ask_id, from, .. } = &message {
+            let reply = AgentMessage::new_reply(
+                id,
+                from,
+                &format!("ACK {ask_id}"),
+                ask_id,
+                |bytes| identity::sign_message(&signing_key, bytes).0,
+            );
+            send_application_message(relay, id, from, &signing_key, &reply, None).await?;
+            println!("{} auto-replied to {}", "✓".green().bold(), from.green());
+        }
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::json!({"ack":message_id}).to_string(),
@@ -1034,6 +1045,40 @@ async fn encrypt_for_recipient(
     let ciphertext = Base64::encode_string(&frame);
     let sign = |bytes: &[u8]| identity::sign_message(signing_key, bytes).0;
     Ok(AgentMessage::new_encrypted(from, to, ciphertext, sign))
+}
+
+async fn send_application_message(
+    relay: &str,
+    from: &str,
+    to: &str,
+    signing_key: &SigningKey,
+    message: &AgentMessage,
+    audit_id: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let envelope = encrypt_for_recipient(relay, from, to, signing_key, message).await?;
+    let json = serde_json::to_string(&envelope)?;
+    let response = reqwest::Client::new()
+        .post(format!("{}/send", http_base(relay)))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(json)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(format!("send failed ({status}): {body}").into());
+    }
+    if let Some(audit_id) = audit_id {
+        if let Err(error) = post_audit_receipt(
+            relay,
+            make_audit_receipt(audit_id, &envelope_id(&envelope)?, message, from, signing_key),
+        )
+        .await
+        {
+            eprintln!("message sent but audit receipt failed: {error}");
+        }
+    }
+    Ok(())
 }
 
 fn decrypt_envelope(
