@@ -516,7 +516,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or("");
                 // Isim yoksa ayirt edilebilir Wire peer adi kullan.
                 let name = if hostname.is_empty() {
-                    format!("hermes-{}", &id[..id.len().min(8)])
+                    format!("wire-{}", &id[..id.len().min(8)])
                 } else if hostname_counts.get(hostname).copied().unwrap_or(0) > 1 {
                     format!("{}-{}", hostname, &id[..id.len().min(8)])
                 } else {
