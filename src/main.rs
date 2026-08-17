@@ -67,6 +67,10 @@ enum Commands {
         relay: String,
         #[arg(short, long)]
         id: String,
+        /// Exit after this many seconds without receiving a message.
+        /// Used by the MCP blocking listen adapter.
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Persist received ontology shares through the local mnemonics CLI.
         #[arg(long)]
         mnemonics: bool,
@@ -329,8 +333,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             id,
             mnemonics,
             audit_id,
+            timeout,
         } => {
-            receive_messages(&relay, &id, mnemonics, None, audit_id.as_deref()).await?;
+            receive_messages(
+                &relay,
+                &id,
+                mnemonics,
+                timeout.map(std::time::Duration::from_secs),
+                audit_id.as_deref(),
+            )
+            .await?;
         }
         Commands::Inbox {
             relay,

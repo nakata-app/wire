@@ -77,7 +77,10 @@ impl IdentityStore {
             attempt += 1;
             let id_full = Uuid::now_v7().to_string();
             id = if attempt > 1 {
-                format!("{}{:02x}", &id_full[..6], attempt)
+                // Deterministic attempt suffix collides when the same-day
+                // timestamp prefix already has many identities. Use a random
+                // 2-hex suffix so a fresh id is produced on every retry.
+                format!("{}{:02x}", &id_full[..6], rand::random::<u8>())
             } else {
                 id_full[..8].to_string()
             };
