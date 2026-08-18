@@ -1,0 +1,27 @@
+{
+  "name": "wire-cli",
+  "version": "0.1.0",
+  "bin": {
+    "wire": "cli-wrapper.cjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "description": "Wire, secure cross-machine agent communication CLI. Signed, encrypted peer messaging and discovery.",
+  "license": "MIT",
+  "scripts": {
+    "postinstall": "node install.cjs"
+  },
+  "optionalDependencies": {
+    "wire-darwin-arm64": "0.1.0",
+    "wire-darwin-x64": "0.1.0",
+    "wire-linux-x64": "0.1.0",
+    "wire-linux-arm64": "0.1.0",
+    "wire-win32-x64": "0.1.0"
+  },
+  "files": [
+    "cli-wrapper.cjs",
+    "install.cjs",
+    "LICENSE"
+  ]
+}

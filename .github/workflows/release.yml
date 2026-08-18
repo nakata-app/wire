@@ -1,0 +1,89 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            pkg: wire-linux-x64
+            bin: wire
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            pkg: wire-linux-arm64
+            bin: wire
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            pkg: wire-darwin-x64
+            bin: wire
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            pkg: wire-darwin-arm64
+            bin: wire
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            pkg: wire-win32-x64
+            bin: wire.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/${{ matrix.pkg }}
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/${{ matrix.pkg }}/
+          cat > dist/${{ matrix.pkg }}/package.json <<EOF
+          {
+            "name": "${{ matrix.pkg }}",
+            "version": "${{ github.ref_name }}",
+            "os": ["${{ matrix.os == 'ubuntu-latest' && 'linux' || matrix.os == 'macos-latest' && 'darwin' || 'win32' }}"],
+            "cpu": ["${{ contains(matrix.target, 'aarch64') && 'arm64' || 'x64' }}"]
+          }
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}
+          path: dist/${{ matrix.pkg }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org/
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish wrapper
+        run: |
+          cd npm
+          npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish platform packages
+        run: |
+          for d in dist/*/; do
+            cd "$d"
+            npm publish --access public
+            cd -
+          done
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
