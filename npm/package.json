@@ -21,7 +21,6 @@
   },
   "files": [
     "cli-wrapper.cjs",
-    "install.cjs",
-    "LICENSE"
+    "install.cjs"
   ]
 }
