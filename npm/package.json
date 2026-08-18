@@ -1,5 +1,5 @@
 {
-  "name": "wire-cli",
+  "name": "wire-relay",
   "version": "0.1.0",
   "bin": {
     "wire": "cli-wrapper.cjs"
