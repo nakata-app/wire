@@ -275,6 +275,40 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+/// Kill any sibling `wire listen` processes spawned by the same parent. When a
+/// svelka process mints a second identity and spawns a second listener without
+/// stopping the first, the old listener lingers and fakes an online status for
+/// a ghost identity. The orphan guard only catches parent death, not identity
+/// churn, so we proactively reap same-parent listeners here. This runs inside
+/// the freshly-spawned listener itself, before it opens its WebSocket, so the
+/// old sibling is gone before the new one takes over.
+fn kill_sibling_listeners() {
+    let my_pid = std::process::id() as i32;
+    let parent_pid = unsafe { libc::getppid() };
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let command = it.collect::<Vec<_>>().join(" ");
+        let (Ok(pid), Ok(ppid)) = (pid_s.parse::<i32>(), ppid_s.parse::<i32>()) else {
+            continue;
+        };
+        if ppid == parent_pid && pid != my_pid && command.contains("wire listen") {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -365,6 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             audit_id,
             timeout,
         } => {
+            kill_sibling_listeners();
             receive_messages(
                 &relay,
                 &id,
