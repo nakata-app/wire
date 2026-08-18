@@ -121,9 +121,39 @@ enum Commands {
         share_type: String,
         #[arg(long)]
         ontology_tag: Option<String>,
+        /// For `--msg-type reply`: the message id this reply answers. Carried in
+        /// the signed `reply_to` field so the origin can correlate concurrent
+        /// requests to the right reply. Ignored for non-reply types.
+        #[arg(long)]
+        reply_to: Option<String>,
+        /// Print the signed, encrypted envelope JSON to stdout INSTEAD of
+        /// posting it to the relay. Lets tooling capture an exact envelope and,
+        /// e.g., POST it twice to exercise the relay's at-least-once dedup.
+        #[arg(long)]
+        emit_only: bool,
         /// Post a signed hash/metadata receipt under this consent.
         #[arg(long)]
         audit_id: Option<String>,
+    },
+    /// Send one message to ALL active peers (fan-out). Resolves the online
+    /// peer set at send time, excludes the sender, encrypts a distinct Noise
+    /// envelope per recipient, and reports per-recipient transport delivery.
+    /// One unreachable peer never suppresses the others. Each recipient still
+    /// ACKs/processes/replies independently through the normal lifecycle; a
+    /// shared broadcast id correlates the fan-out.
+    Broadcast {
+        #[arg(short, long, default_value = "http://127.0.0.1:9741")]
+        relay: String,
+        #[arg(short = 'f', long)]
+        from: String,
+        #[arg(short, long)]
+        message: String,
+        #[arg(short = 'y', long, default_value = "ask")]
+        msg_type: String,
+        /// Only fan out to peers whose live heartbeat is fresh (responsive),
+        /// not merely socket-connected. Off by default (all online peers).
+        #[arg(long)]
+        responsive_only: bool,
     },
     Discover {
         #[arg(short, long, default_value = "http://127.0.0.1:9741")]
@@ -431,6 +461,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             message,
             share_type,
             ontology_tag,
+            reply_to,
+            emit_only,
             audit_id,
         } => {
             if !IdentityStore::validate_id(&to) {
@@ -443,9 +475,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 s
             };
 
+            // Correlation: for a reply, carry the id of the request being
+            // answered so a concurrent asker can match reply→request. Empty when
+            // omitted (backward compatible with unthreaded replies).
+            let reply_to_id = reply_to.as_deref().unwrap_or("");
             let msg = match msg_type.as_str() {
                 "delegate" => AgentMessage::new_delegate(&from, &to, &message, None, sign),
-                "reply" => AgentMessage::new_reply(&from, &to, &message, "", sign),
+                "reply" => AgentMessage::new_reply(&from, &to, &message, reply_to_id, sign),
                 "share" => {
                     let st = match share_type.as_str() {
                         "decision" => messaging::ShareType::Decision,
@@ -460,6 +496,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let envelope = encrypt_for_recipient(&relay, &from, &to, &sk, &msg).await?;
             let json = serde_json::to_string(&envelope)?;
+            if emit_only {
+                // Capture path: print the exact signed envelope and stop. Tooling
+                // can POST this same JSON to /send twice to prove the relay's
+                // dedup rejects the replay (at-least-once + idempotent processing).
+                println!("{json}");
+                return Ok(());
+            }
             let response = reqwest::Client::new()
                 .post(format!("{}/send", http_base(&relay)))
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -482,6 +525,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             println!("{} {} {} {}", "✓".green().bold(), "Sent to".green(), to.green().bold(), body);
+        }
+        Commands::Broadcast {
+            relay,
+            from,
+            message,
+            msg_type,
+            responsive_only,
+        } => {
+            run_broadcast(&relay, &from, &message, &msg_type, responsive_only).await?;
         }
         Commands::Discover { relay } => {
             let online_only = std::env::var("WIRE_DISCOVER_ALL").is_err();
@@ -699,6 +751,141 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The transport result of delivering one broadcast leg to one recipient.
+/// `delivered` = reached the peer's live socket now; `queued` = durably parked
+/// for an offline peer; `failed` = the relay rejected the leg (e.g. no key yet,
+/// rate limit). One failed leg never aborts the rest of the fan-out.
+struct BroadcastLeg {
+    peer: String,
+    outcome: String,
+    detail: String,
+}
+
+/// Fan out one message to every active peer. Resolves the online peer set at
+/// send time (relay is the source of truth), excludes the sender, and encrypts
+/// a DISTINCT Noise envelope per recipient (the relay never sees plaintext, so
+/// fan-out is client-side by construction). Each leg is independent: a peer
+/// that is unreachable or rejected is recorded and skipped without suppressing
+/// the peers that succeed. A shared `broadcast_id` correlates the fan-out so a
+/// later reply on any leg can be tied back to this broadcast. Each recipient
+/// still ACKs / processes / replies on its own through the normal lifecycle.
+async fn run_broadcast(
+    relay: &str,
+    from: &str,
+    message: &str,
+    msg_type: &str,
+    responsive_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let broadcast_id = uuid::Uuid::now_v7().to_string();
+    let agents: Vec<serde_json::Value> = reqwest::get(format!(
+        "{}/agents?online=true",
+        http_base(relay)
+    ))
+    .await?
+    .json()
+    .await?;
+
+    // Resolve the recipient set: online peers, excluding the sender, and
+    // (optionally) only those with a fresh heartbeat. This is the semantically
+    // valid recipient set — never a stale config list.
+    let recipients: Vec<String> = agents
+        .iter()
+        .filter(|a| a.get("status").and_then(|v| v.as_str()) == Some("online"))
+        .filter(|a| !responsive_only || a.get("responsive").and_then(|v| v.as_bool()) == Some(true))
+        .filter_map(|a| a.get("id").and_then(|v| v.as_str()).map(str::to_owned))
+        .filter(|id| id != from)
+        .collect();
+
+    if recipients.is_empty() {
+        println!(
+            "{} Broadcast {}: no active peers to reach",
+            "○".yellow(),
+            broadcast_id.dimmed()
+        );
+        return Ok(());
+    }
+
+    let (_, sk) = IdentityStore::new()?.load(from)?;
+    let sign = |d: &[u8]| identity::sign_message(&sk, d).0;
+
+    let mut legs: Vec<BroadcastLeg> = Vec::new();
+    for to in &recipients {
+        // Build a fresh signed inner message per recipient (distinct id).
+        let inner = match msg_type {
+            "delegate" => AgentMessage::new_delegate(from, to, message, None, &sign),
+            "share" => AgentMessage::new_share(
+                from,
+                to,
+                messaging::ShareType::Fact,
+                message,
+                None,
+                &sign,
+            ),
+            _ => AgentMessage::new_ask(from, to, message, &sign),
+        };
+        // Encrypt a distinct Noise envelope for this recipient and POST it.
+        // Any per-leg failure is captured, never propagated: the loop keeps
+        // reaching the remaining peers.
+        let leg = match encrypt_for_recipient(relay, from, to, &sk, &inner).await {
+            Ok(envelope) => match reqwest::Client::new()
+                .post(format!("{}/send", http_base(relay)))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_string(&envelope)?)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let ok = resp.status().is_success();
+                    let body = resp.text().await.unwrap_or_default();
+                    if ok {
+                        // Relay reports transport delivery: delivered|queued.
+                        let delivery = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("delivery").and_then(|d| d.as_str()).map(str::to_owned))
+                            .unwrap_or_else(|| "accepted".into());
+                        BroadcastLeg { peer: to.clone(), outcome: delivery, detail: String::new() }
+                    } else {
+                        BroadcastLeg { peer: to.clone(), outcome: "failed".into(), detail: body }
+                    }
+                }
+                Err(error) => BroadcastLeg { peer: to.clone(), outcome: "unreachable".into(), detail: error.to_string() },
+            },
+            Err(error) => BroadcastLeg { peer: to.clone(), outcome: "failed".into(), detail: error.to_string() },
+        };
+        legs.push(leg);
+    }
+
+    // Fan-out observability: one line per recipient, then a rollup. Successes
+    // and failures are both visible; a single failure is not hidden.
+    let delivered = legs.iter().filter(|l| l.outcome == "delivered").count();
+    let queued = legs.iter().filter(|l| l.outcome == "queued").count();
+    let failed = legs.len() - delivered - queued;
+    println!(
+        "{} Broadcast {} → {} peer(s)",
+        "●".cyan().bold(),
+        broadcast_id.dimmed(),
+        legs.len()
+    );
+    for leg in &legs {
+        let mark = match leg.outcome.as_str() {
+            "delivered" => "✓".green(),
+            "queued" => "→".yellow(),
+            _ => "✗".red(),
+        };
+        let short = &leg.peer[..leg.peer.len().min(8)];
+        if leg.detail.is_empty() {
+            println!("  {} {} {}", mark, short.bold(), leg.outcome);
+        } else {
+            println!("  {} {} {} ({})", mark, short.bold(), leg.outcome, leg.detail.dimmed());
+        }
+    }
+    println!(
+        "  {} delivered · {} queued · {} failed",
+        delivered, queued, failed
+    );
+    Ok(())
+}
+
 async fn receive_messages(
     relay: &str,
     id: &str,
@@ -796,17 +983,20 @@ async fn receive_messages(
                 )?;
             }
         }
-        if let AgentMessage::Ask { id: ask_id, from, .. } = &message {
-            let reply = AgentMessage::new_reply(
-                id,
-                from,
-                &format!("ACK {ask_id}"),
-                ask_id,
-                |bytes| identity::sign_message(&signing_key, bytes).0,
-            );
-            send_application_message(relay, id, from, &signing_key, &reply, None).await?;
-            println!("{} auto-replied to {}", "✓".green().bold(), from.green());
-        }
+        // Transport ACK ONLY. This frame proves the runtime received and
+        // decrypted the message so the relay can move it out of `pending` into
+        // the durable archive; it is NOT a semantic reply and must never be
+        // mistaken for one.
+        //
+        // A previous version auto-emitted a `reply` carrying "ACK <id>" here.
+        // That was a FAKE semantic success: it answered on the peer's behalf
+        // before any model/agent ever saw the message, short-circuiting the
+        // real request/response lifecycle and racing the genuine turn reply.
+        // The real semantic response is now the responsibility of the SVELKA
+        // runtime turn (svelka-work: run-turn.ts drains the message into a turn
+        // and, at the turn boundary, sends the model's actual answer back via
+        // `wire send --msg-type reply`). Wire's job at this layer is durable
+        // transport + transport-ack only.
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::json!({"ack":message_id}).to_string(),
@@ -1059,6 +1249,11 @@ async fn encrypt_for_recipient(
     Ok(AgentMessage::new_encrypted(from, to, ciphertext, sign))
 }
 
+/// Encrypt+sign+POST one application message to a peer. Retained as the shared
+/// helper for sending a semantic message from Rust; the former in-loop caller
+/// (the fake auto-ACK reply) was removed because semantic replies now come from
+/// the real SVELKA turn, not from the transport listener.
+#[allow(dead_code)]
 async fn send_application_message(
     relay: &str,
     from: &str,
@@ -1144,16 +1339,49 @@ async fn registered_sender_key(
 }
 
 fn display(msg: &AgentMessage) {
+    // The tag carries the message id as `#<id>` after the sender so the SVELKA
+    // stdout bridge can lift it into WireMessage.id and thread a correlated
+    // reply (`reply_to = <id>`). The `#<id>` suffix is backward compatible: the
+    // TS parser splits the sender token on the first space and treats a leading
+    // `#` token as the id, and older parsers that ignore it still read the
+    // sender and payload unchanged.
     match msg {
-        AgentMessage::Ask { from, payload, .. } => println!("{} [ASK {}] {}", "●".green(), from.dimmed(), payload),
-        AgentMessage::Delegate { from, task, .. } => println!("{} [DELEGATE {}] {}", "●".yellow(), from.dimmed(), task),
+        AgentMessage::Ask { id, from, payload, .. } => {
+            println!("{} [ASK {} #{}] {}", "●".green(), from.dimmed(), id.dimmed(), payload)
+        }
+        AgentMessage::Delegate { id, from, task, .. } => {
+            println!("{} [DELEGATE {} #{}] {}", "●".yellow(), from.dimmed(), id.dimmed(), task)
+        }
         AgentMessage::Share {
+            id,
             from,
             share_type,
             content,
             ..
-        } => println!("{} [SHARE:{share_type:?} {}] {}", "●".blue(), from.dimmed(), content),
-        AgentMessage::Reply { from, payload, .. } => println!("{} [REPLY {}] {}", "●".cyan(), from.dimmed(), payload),
+        } => println!(
+            "{} [SHARE:{share_type:?} {} #{}] {}",
+            "●".blue(),
+            from.dimmed(),
+            id.dimmed(),
+            content
+        ),
+        AgentMessage::Reply { id, from, payload, reply_to, .. } => {
+            // Carry both this reply's own id (`#<id>`) and, when present, the
+            // correlation target (`re:<reply_to>`) so a concurrent asker can
+            // match this reply to the exact request it answers.
+            if reply_to.is_empty() {
+                println!("{} [REPLY {} #{}] {}", "●".cyan(), from.dimmed(), id.dimmed(), payload)
+            } else {
+                println!(
+                    "{} [REPLY {} #{} re:{}] {}",
+                    "●".cyan(),
+                    from.dimmed(),
+                    id.dimmed(),
+                    reply_to.dimmed(),
+                    payload
+                )
+            }
+        }
         AgentMessage::Heartbeat { id, hostname, .. } => println!("{} [HB {}@{}]", "●".magenta(), id.dimmed(), hostname),
         _ => println!("{msg:?}"),
     }
