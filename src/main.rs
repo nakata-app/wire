@@ -949,6 +949,20 @@ async fn receive_messages(
     // as online. Track the parent PID and exit as soon as it is gone.
     let parent_pid = unsafe { libc::getppid() };
 
+    // Liveness heartbeat: a long-running `listen` never posts /status on its
+    // own (only interactive sessions publish thinking/idle), so the relay's
+    // `responsive` flag stayed false forever for every headless bridge and
+    // `discover` could not tell a live listener from a stale socket. While in
+    // persistent-listen mode (no idle timeout, i.e. NOT a short `inbox` poll),
+    // prove liveness with an `idle` status post every tick. The relay's
+    // responsive window is 90s; 60s keeps it fresh with margin. Best-effort:
+    // a failed post is ignored, the socket read below is the real health gate.
+    let mut status_tick = if idle_timeout.is_none() {
+        Some(tokio::time::interval(std::time::Duration::from_secs(60)))
+    } else {
+        None
+    };
+
     loop {
         // Parent died (reparented to init, or kill(pid, 0) fails): shut down
         // instead of lingering as an orphan that fakes an online status.
@@ -961,6 +975,14 @@ async fn receive_messages(
             match tokio::time::timeout(duration, socket.next()).await {
                 Ok(frame) => frame,
                 Err(_) => break,
+            }
+        } else if let Some(tick) = status_tick.as_mut() {
+            tokio::select! {
+                _ = tick.tick() => {
+                    post_listener_idle_status(relay, id).await;
+                    continue;
+                }
+                frame = socket.next() => frame,
             }
         } else {
             socket.next().await
