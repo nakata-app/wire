@@ -787,9 +787,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The transport result of delivering one broadcast leg to one recipient.
-/// `delivered` = reached the peer's live socket now; `queued` = durably parked
-/// for an offline peer; `failed` = the relay rejected the leg (e.g. no key yet,
-/// rate limit). One failed leg never aborts the rest of the fan-out.
+/// `dispatched` = accepted into the relay's live WebSocket channel; `queued` =
+/// durably retained until a channel can be used; `failed` = the relay rejected
+/// the leg (e.g. no key yet, rate limit). A dispatch is not recipient ACK or a
+/// semantic reply. One failed leg never aborts the rest of the fan-out.
 struct BroadcastLeg {
     peer: String,
     outcome: String,
@@ -873,7 +874,7 @@ async fn run_broadcast(
                     let ok = resp.status().is_success();
                     let body = resp.text().await.unwrap_or_default();
                     if ok {
-                        // Relay reports transport delivery: delivered|queued.
+                        // Relay reports transport hand-off: dispatched|queued.
                         let delivery = serde_json::from_str::<serde_json::Value>(&body)
                             .ok()
                             .and_then(|v| v.get("delivery").and_then(|d| d.as_str()).map(str::to_owned))
@@ -892,9 +893,9 @@ async fn run_broadcast(
 
     // Fan-out observability: one line per recipient, then a rollup. Successes
     // and failures are both visible; a single failure is not hidden.
-    let delivered = legs.iter().filter(|l| l.outcome == "delivered").count();
+    let dispatched = legs.iter().filter(|l| l.outcome == "dispatched").count();
     let queued = legs.iter().filter(|l| l.outcome == "queued").count();
-    let failed = legs.len() - delivered - queued;
+    let failed = legs.len() - dispatched - queued;
     println!(
         "{} Broadcast {} → {} peer(s)",
         "●".cyan().bold(),
@@ -903,7 +904,7 @@ async fn run_broadcast(
     );
     for leg in &legs {
         let mark = match leg.outcome.as_str() {
-            "delivered" => "✓".green(),
+            "dispatched" => "✓".green(),
             "queued" => "→".yellow(),
             _ => "✗".red(),
         };
@@ -915,10 +916,23 @@ async fn run_broadcast(
         }
     }
     println!(
-        "  {} delivered · {} queued · {} failed",
-        delivered, queued, failed
+        "  {} dispatched · {} queued · {} failed",
+        dispatched, queued, failed
     );
     Ok(())
+}
+
+/// Best-effort liveness ping for persistent listeners (see receive_messages).
+/// POSTs `{"id","status":"idle"}` so the relay marks this agent responsive.
+/// Failures are swallowed: the socket read is the authoritative health gate,
+/// this only refreshes the presence flag.
+async fn post_listener_idle_status(relay: &str, id: &str) {
+    let url = format!("{}/status", http_base(relay));
+    let _ = reqwest::Client::new()
+        .post(url)
+        .json(&serde_json::json!({"id": id, "status": "idle"}))
+        .send()
+        .await;
 }
 
 async fn receive_messages(
@@ -963,6 +977,13 @@ async fn receive_messages(
         None
     };
 
+    // Idle timeout is measured from the last *real* message, not the last
+    // socket frame. The relay pings every 30s and we answer with Pong; if the
+    // timer reset on every frame, a short `inbox --idle-ms` poll would never
+    // exit because pings keep arriving. Track the last message timestamp and
+    // sleep until the deadline instead of re-arming a per-frame timeout.
+    let mut last_message_at = std::time::Instant::now();
+
     loop {
         // Parent died (reparented to init, or kill(pid, 0) fails): shut down
         // instead of lingering as an orphan that fakes an online status.
@@ -972,9 +993,13 @@ async fn receive_messages(
             break;
         }
         let frame = if let Some(duration) = idle_timeout {
-            match tokio::time::timeout(duration, socket.next()).await {
-                Ok(frame) => frame,
-                Err(_) => break,
+            // Sleep until the idle deadline, but wake early if a frame arrives
+            // so we can still answer pings. Only a real message resets the
+            // deadline; pings/other frames do not.
+            let deadline = last_message_at + duration;
+            tokio::select! {
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => break,
+                frame = socket.next() => frame,
             }
         } else if let Some(tick) = status_tick.as_mut() {
             tokio::select! {
@@ -1023,6 +1048,7 @@ async fn receive_messages(
             }
         }
         display(&message);
+        last_message_at = std::time::Instant::now();
         if mnemonics {
             if let AgentMessage::Share {
                 from,

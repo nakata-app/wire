@@ -156,6 +156,13 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
     let pins = load_pins(&pins_path)?;
     let pending = load_pending(&pending_path)?;
     let archive = load_pending(&archive_path)?;
+    // A restart must retain replay protection for messages that were already
+    // persisted, whether they still await a transport ACK or were archived
+    // after one. The in-memory cache remains bounded; storage is the restart
+    // source of truth for its retained messages.
+    let mut seen_messages = ReplayCache::new(100_000);
+    restore_replay_cache(&mut seen_messages, &pending);
+    restore_replay_cache(&mut seen_messages, &archive);
     let audit_consents = load_audit_consents(&audit_consents_path)?;
     let audit_receipts = load_audit_receipts(&audit_receipts_path)?;
     let audit_revokes = load_audit_revokes(&audit_revokes_path)?;
@@ -187,7 +194,7 @@ pub async fn run(cli: RelayArgs) -> Result<(), Box<dyn std::error::Error>> {
         cards_path,
         limiter: RwLock::new(RateLimiter::new()),
         policy_store: PolicyStore::new(),
-        seen_messages: RwLock::new(ReplayCache::new(100_000)),
+        seen_messages: RwLock::new(seen_messages),
         pending: RwLock::new(pending),
         pending_path,
         archive: RwLock::new(archive),
@@ -1274,10 +1281,28 @@ async fn handle_request(
                         }
                     }
                     let ws_push = push_via_ws(&state, to, &msg).await;
-                    let method = if ws_push == WsPush::Delivered { "ws" } else { "relay_queue" };
+                    // Report the transport hand-off precisely. This is never a
+                    // semantic fact: "dispatched" means the relay accepted the
+                    // message into its live WebSocket channel; it remains pending
+                    // until the recipient returns a transport ACK. "queued" means
+                    // there was no immediately usable channel. Neither proves the
+                    // recipient processed the message or replied; that needs a
+                    // later `reply` correlated on `reply_to`. The legacy
+                    // {"status":"accepted"} shape is preserved for older clients.
+                    let delivery = if ws_push == WsPush::Delivered {
+                        "dispatched"
+                    } else {
+                        "queued"
+                    };
+                    let method = if ws_push == WsPush::Delivered { "ws_channel" } else { "relay_queue" };
                     *response.status_mut() = StatusCode::OK;
                     *response.body_mut() = Body::from(
-                        serde_json::json!({"status":"accepted","via":method}).to_string(),
+                        serde_json::json!({
+                            "status": "accepted",
+                            "delivery": delivery,
+                            "via": method,
+                        })
+                        .to_string(),
                     );
                 } else {
                     state.seen_messages.write().await.remove(message_id);
@@ -2193,6 +2218,16 @@ async fn cleanup_ws_disconnect(
 }
 
 type PendingQueues = HashMap<String, VecDeque<String>>;
+
+fn restore_replay_cache(cache: &mut ReplayCache, queues: &PendingQueues) {
+    for encoded in queues.values().flatten() {
+        if let Ok(message) = serde_json::from_str::<AgentMessage>(encoded) {
+            if let Some(id) = message.message_id() {
+                cache.insert(id);
+            }
+        }
+    }
+}
 
 fn load_pending(path: &std::path::Path) -> Result<PendingQueues, Box<dyn std::error::Error>> {
     if !path.exists() {
