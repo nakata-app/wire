@@ -1715,6 +1715,7 @@ fn persist_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(), s
     std::fs::rename(temporary, path)
 }
 
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1934,7 +1935,7 @@ mod tests {
     fn archive_messages_ignores_empty_input() {
         let mut archive = PendingQueues::new();
         archive_messages(&mut archive, "codex", Vec::new());
-        assert!(archive.get("codex").is_none());
+        assert!(!archive.contains_key("codex"));
     }
 
     #[test]
@@ -2170,7 +2171,7 @@ async fn handle_ws_connection(
                 if last_activity.elapsed() >= WS_PING_TIMEOUT {
                     break;
                 }
-                if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if ws.send(Message::Ping(Vec::new())).await.is_err() {
                     break;
                 }
             }

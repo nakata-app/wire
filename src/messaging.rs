@@ -555,7 +555,7 @@ impl AgentMessage {
     /// session_id, status) tasir. Status alani A2A task-status degerlerinden
     /// biri olmalidir: "submitted"|"working"|"input-required"|"completed"|
     /// "canceled"|"failed"|"unknown".
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn new_delegate_task(
         from: &str,
         to: &str,
@@ -612,6 +612,7 @@ impl AgentMessage {
         message
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_id(&self) -> Option<&str> {
         match self {
             AgentMessage::Ask { from, .. }

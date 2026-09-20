@@ -86,7 +86,7 @@ impl PolicyStore {
             fs::create_dir_all(parent)?;
         }
         let yaml = serde_yaml::to_string(policy)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         fs::write(&self.path, yaml)
     }
 

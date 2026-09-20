@@ -666,8 +666,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             println!("{} {} [{class}] with {}: {}", "✓".green().bold(), "Shared".green(), to.green().bold(), body);
-            if tag.is_some() {
-                println!("  Tag: {}", tag.as_ref().unwrap());
+            if let Some(tag) = tag.as_ref() {
+                println!("  Tag: {tag}");
             }
         }
         Commands::NoiseSelfTest => {
@@ -838,16 +838,16 @@ async fn run_broadcast(
     for to in &recipients {
         // Build a fresh signed inner message per recipient (distinct id).
         let inner = match msg_type {
-            "delegate" => AgentMessage::new_delegate(from, to, message, None, &sign),
+            "delegate" => AgentMessage::new_delegate(from, to, message, None, sign),
             "share" => AgentMessage::new_share(
                 from,
                 to,
                 messaging::ShareType::Fact,
                 message,
                 None,
-                &sign,
+                sign,
             ),
-            _ => AgentMessage::new_ask(from, to, message, &sign),
+            _ => AgentMessage::new_ask(from, to, message, sign),
         };
         // Encrypt a distinct Noise envelope for this recipient and POST it.
         // Any per-leg failure is captured, never propagated: the loop keeps
