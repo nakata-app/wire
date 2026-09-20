@@ -36,6 +36,8 @@ fn run(home: &Path, args: &[&str]) -> Output {
     output
 }
 
+// The returned Child is explicitly killed and waited by every test that owns it.
+#[allow(clippy::zombie_processes)]
 fn start_relay(home: &Path, state: &Path, addr: &str) -> Child {
     let child = Command::new(binary())
         .args([

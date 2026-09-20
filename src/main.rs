@@ -63,6 +63,9 @@ enum Commands {
         message: String,
     },
     Listen {
+        /// Emit decrypted messages as lossless JSON Lines.
+        #[arg(long)]
+        json: bool,
         #[arg(short, long, default_value = "ws://127.0.0.1:9741")]
         relay: String,
         #[arg(short, long)]
@@ -107,6 +110,12 @@ enum Commands {
         audit_id: Option<String>,
     },
     Send {
+        /// Emit machine-readable inner message and envelope identifiers.
+        #[arg(long)]
+        json: bool,
+        /// Semantic reply state, distinct from transport receipt.
+        #[arg(long, value_parser = ["acknowledged", "completed", "failed"])]
+        reply_status: Option<String>,
         #[arg(short, long, default_value = "ws://127.0.0.1:9741")]
         relay: String,
         #[arg(short = 'f', long)]
@@ -275,40 +284,6 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
-/// Kill any sibling `wire listen` processes spawned by the same parent. When a
-/// svelka process mints a second identity and spawns a second listener without
-/// stopping the first, the old listener lingers and fakes an online status for
-/// a ghost identity. The orphan guard only catches parent death, not identity
-/// churn, so we proactively reap same-parent listeners here. This runs inside
-/// the freshly-spawned listener itself, before it opens its WebSocket, so the
-/// old sibling is gone before the new one takes over.
-fn kill_sibling_listeners() {
-    let my_pid = std::process::id() as i32;
-    let parent_pid = unsafe { libc::getppid() };
-    let Ok(out) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,command="])
-        .output()
-    else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(pid_s), Some(ppid_s)) = (it.next(), it.next()) else {
-            continue;
-        };
-        let command = it.collect::<Vec<_>>().join(" ");
-        let (Ok(pid), Ok(ppid)) = (pid_s.parse::<i32>(), ppid_s.parse::<i32>()) else {
-            continue;
-        };
-        if ppid == parent_pid && pid != my_pid && command.contains("wire listen") {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -393,19 +368,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => println!("INVALID: {e}"),
         },
         Commands::Listen {
+            json,
             relay,
             id,
             mnemonics,
             audit_id,
             timeout,
         } => {
-            kill_sibling_listeners();
             receive_messages(
                 &relay,
                 &id,
                 mnemonics,
                 timeout.map(std::time::Duration::from_secs),
                 audit_id.as_deref(),
+                json,
             )
             .await?;
         }
@@ -422,6 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mnemonics,
                 Some(std::time::Duration::from_millis(idle_ms)),
                 audit_id.as_deref(),
+                false,
             )
             .await?;
             if received == 0 {
@@ -489,6 +466,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("--- {shown} message(s) from history for {id} ---");
         }
         Commands::Send {
+            json: json_output,
+            reply_status,
             relay,
             from,
             to,
@@ -516,7 +495,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let reply_to_id = reply_to.as_deref().unwrap_or("");
             let msg = match msg_type.as_str() {
                 "delegate" => AgentMessage::new_delegate(&from, &to, &message, None, sign),
-                "reply" => AgentMessage::new_reply(&from, &to, &message, reply_to_id, sign),
+                "reply" => match reply_status.as_deref() {
+                    Some(status) => AgentMessage::new_reply_parts(&from, &to, &message, reply_to_id, vec![], Some(status), sign),
+                    None => AgentMessage::new_reply(&from, &to, &message, reply_to_id, sign),
+                },
                 "share" => {
                     let st = match share_type.as_str() {
                         "decision" => messaging::ShareType::Decision,
@@ -535,7 +517,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Capture path: print the exact signed envelope and stop. Tooling
                 // can POST this same JSON to /send twice to prove the relay's
                 // dedup rejects the replay (at-least-once + idempotent processing).
-                println!("{json}");
+                if json_output {
+                    println!("{}", serde_json::json!({"message_id": msg.message_id(), "envelope_id": envelope.message_id(), "envelope": envelope}));
+                } else {
+                    println!("{json}");
+                }
                 return Ok(());
             }
             let response = reqwest::Client::new()
@@ -559,7 +545,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("message sent but audit receipt failed: {error}");
                 }
             }
-            println!("{} {} {} {}", "✓".green().bold(), "Sent to".green(), to.green().bold(), body);
+            if json_output {
+                println!("{}", serde_json::json!({"message_id": msg.message_id(), "envelope_id": envelope.message_id(), "to": to, "result": body}));
+            } else {
+                println!("{} {} {} {}", "✓".green().bold(), "Sent to".green(), to.green().bold(), body);
+            }
         }
         Commands::Broadcast {
             relay,
@@ -941,6 +931,7 @@ async fn receive_messages(
     mnemonics: bool,
     idle_timeout: Option<std::time::Duration>,
     audit_id: Option<&str>,
+    json_output: bool,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let (_, signing_key) = IdentityStore::new()?.load(id)?;
     let timestamp = chrono::Utc::now().to_rfc3339();
@@ -956,7 +947,11 @@ async fn receive_messages(
     let ws_url = format!("{}/ws?{query}", ws_base(relay));
     let (mut socket, _) = tokio_tungstenite::connect_async(ws_url).await?;
     let mut received = 0usize;
-    println!("Listening as {id}...");
+    if json_output {
+        println!("{}", serde_json::json!({"type": "ready", "id": id}));
+    } else {
+        println!("Listening as {id}...");
+    }
 
     // Orphan guard: if the parent process dies, this listener would otherwise
     // keep its WebSocket open forever and the relay would report a dead agent
@@ -1047,7 +1042,11 @@ async fn receive_messages(
                 eprintln!("audit receipt failed: {error}");
             }
         }
-        display(&message);
+        if json_output {
+            println!("{}", serde_json::to_string(&message)?);
+        } else {
+            display(&message);
+        }
         last_message_at = std::time::Instant::now();
         if mnemonics {
             if let AgentMessage::Share {
@@ -1448,22 +1447,13 @@ fn display(msg: &AgentMessage) {
             id.dimmed(),
             content
         ),
-        AgentMessage::Reply { id, from, payload, reply_to, .. } => {
+        AgentMessage::Reply { id, from, payload, reply_to, status, .. } => {
             // Carry both this reply's own id (`#<id>`) and, when present, the
             // correlation target (`re:<reply_to>`) so a concurrent asker can
             // match this reply to the exact request it answers.
-            if reply_to.is_empty() {
-                println!("{} [REPLY {} #{}] {}", "●".cyan(), from.dimmed(), id.dimmed(), payload)
-            } else {
-                println!(
-                    "{} [REPLY {} #{} re:{}] {}",
-                    "●".cyan(),
-                    from.dimmed(),
-                    id.dimmed(),
-                    reply_to.dimmed(),
-                    payload
-                )
-            }
+            let correlation = if reply_to.is_empty() { String::new() } else { format!(" re:{reply_to}") };
+            let state = status.as_ref().map(|s| format!(" status:{s}")).unwrap_or_default();
+            println!("{} [REPLY {} #{}{}{}] {}", "●".cyan(), from.dimmed(), id.dimmed(), correlation, state, payload);
         }
         AgentMessage::Heartbeat { id, hostname, .. } => println!("{} [HB {}@{}]", "●".magenta(), id.dimmed(), hostname),
         _ => println!("{msg:?}"),
@@ -1476,5 +1466,45 @@ fn share_type_name(share_type: &messaging::ShareType) -> &'static str {
         messaging::ShareType::Fact => "fact",
         messaging::ShareType::Artifact => "artifact",
         messaging::ShareType::Preference => "preference",
+    }
+}
+
+
+#[cfg(test)]
+mod cli_contract_tests {
+    use super::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn listen_json_flag_is_part_of_the_cli_contract() {
+        let cli = Cli::try_parse_from(["wire", "listen", "--id", "deadbeef", "--json"]).unwrap();
+        match cli.command {
+            Commands::Listen { json, .. } => assert!(json),
+            _ => panic!("expected listen command"),
+        }
+    }
+
+    #[test]
+    fn send_json_and_reply_status_are_part_of_the_cli_contract() {
+        let cli = Cli::try_parse_from([
+            "wire", "send", "--from", "aaaa", "--to", "bbbb", "--message", "done",
+            "--msg-type", "reply", "--reply-to", "req-1", "--reply-status", "completed", "--json",
+        ]).unwrap();
+        match cli.command {
+            Commands::Send { json, reply_status, .. } => {
+                assert!(json);
+                assert_eq!(reply_status.as_deref(), Some("completed"));
+            }
+            _ => panic!("expected send command"),
+        }
+    }
+
+    #[test]
+    fn invalid_reply_status_is_rejected() {
+        let parsed = Cli::try_parse_from([
+            "wire", "send", "--from", "aaaa", "--to", "bbbb", "--message", "done",
+            "--reply-status", "maybe",
+        ]);
+        assert!(parsed.is_err());
     }
 }

@@ -2187,7 +2187,7 @@ async fn handle_ws_connection(
 /// state.agents'tan SİLMEZ, aksi halde kimlik yeniden register edilene kadar
 /// send/inbox/listen 401 ("unauthorized") döner. Ghost backlog koruması yalnızca
 /// pin'li olmayan geçici kimlikler için geçerlidir.
-
+///
 /// Disconnect cleanup shared by the WS handler and tests: drop the current
 /// connection and, when it was the last one, clear the agent's live status
 /// AND remove the agent record itself. The record removal is what prevents
