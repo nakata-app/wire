@@ -29,6 +29,8 @@ _spec.loader.exec_module(wire)
 
 CODEX_BIN = os.environ.get("CODEX_BIN", os.path.expanduser("~/.local/bin/codex"))
 CHANNEL_PUSH = os.environ.get("WIRE_MCP_CHANNEL") == "1"
+INBOX_DIR = os.path.expanduser("~/.wire/inbox")
+DELIVERY_DIR = os.path.expanduser("~/.wire/delivery")
 _stdout_lock = threading.Lock()
 
 
@@ -53,6 +55,17 @@ def _claude_session_name():
 
 
 _PARENT_COMM = _parent_comm()
+
+
+def _parent_has_channel():
+    """Claude kanalı yalnız oturum `--dangerously-load-development-channels server:wire` (ya da --channels) ile
+    açıldıysa kaydeder; aksi halde bildirim sessizce düşer (belge: channels-reference). Ana sürecin komut satırına bak."""
+    try:
+        cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(os.getppid())],
+                             capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return False
+    return ("--dangerously-load-development-channels" in cmd or "--channels" in cmd) and "wire" in cmd
 CLI_KIND = _PARENT_COMM if _PARENT_COMM in ("codex", "opencode") else "claude"
 OPENCODE_SPOOL = os.path.expanduser(f"~/.nakata/wire-opencode/{os.getppid()}")
 if CLI_KIND in ("codex", "opencode"):
@@ -61,6 +74,7 @@ else:
     session = _claude_session_name()
     DEFAULT_NAME = f"claude-{session}" if session else f"wire-mcp-{os.getpid()}"
 CLI_NAME = os.environ.get("WIRE_MCP_NAME", DEFAULT_NAME)
+CHANNEL_LIVE = CLI_KIND == "claude" and CHANNEL_PUSH and _parent_has_channel()
 
 
 def _identity():
@@ -94,6 +108,30 @@ def _push_channel(msg):
     text = msg.get("payload", msg.get("task", msg.get("content", "")))
     _write_msg({"jsonrpc": "2.0", "method": "notifications/claude/channel",
                 "params": {"content": text, "meta": {k: v for k, v in meta.items() if v}}})
+
+
+def _push_inbox(msg):
+    """Kanalsız Claude oturumu: mesaj kaybolmasın, oturumun gelen kutusuna yazılır; wire_inbox kancası
+    bir sonraki kullanıcı mesajında ya da araç adımında konuşmaya ekler."""
+    os.makedirs(INBOX_DIR, exist_ok=True)
+    path = os.path.join(INBOX_DIR, f"{os.getppid()}.jsonl")
+    rec = {k: msg.get(k) for k in ("from", "type", "id", "reply_to", "status", "share_type")}
+    try:
+        rec["from_name"] = next((p["hostname"] for p in wire.live_peers() if p["id"] == msg.get("from")), None)
+    except Exception:
+        rec["from_name"] = None
+    rec["text"] = msg.get("payload", msg.get("task", msg.get("content", "")))
+    with open(path, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _write_delivery_mode():
+    if not MY_ID or CLI_KIND != "claude":
+        return
+    os.makedirs(DELIVERY_DIR, exist_ok=True)
+    with open(os.path.join(DELIVERY_DIR, MY_ID), "w") as f:
+        f.write("push" if CHANNEL_LIVE else "next-turn")
 
 
 def _codex_thread_ids():
@@ -164,8 +202,10 @@ def _on_message(msg):
         _push_codex(msg)
     elif CLI_KIND == "opencode":
         _push_opencode(msg)
-    elif CHANNEL_PUSH:
+    elif CHANNEL_LIVE:
         _push_channel(msg)
+    else:
+        _push_inbox(msg)
 
 
 def _cleanup_live(*_):
@@ -175,6 +215,10 @@ def _cleanup_live(*_):
                 os.unlink(os.path.join(wire.LIVE_DIR, MY_ID + ext))
             except OSError:
                 pass
+        try:
+            os.unlink(os.path.join(DELIVERY_DIR, MY_ID))
+        except OSError:
+            pass
     if CLI_KIND == "opencode":
         try:
             os.rmdir(OPENCODE_SPOOL)
@@ -197,6 +241,7 @@ def _start_listener():
         os.close(fd)
         return
     threading.Thread(target=wire.listen, args=(MY_ID, CLI_NAME, _on_message), daemon=True).start()
+    _write_delivery_mode()
 
 
 # ---- araçlar -------------------------------------------------------------------
@@ -242,7 +287,18 @@ def _handle_tool(name, args):
         except SystemExit as exc:
             return {"error": str(exc)}
         ok, detail = wire.deliver(env)
-        return {"result": f"→ {detail} (id {env['message_id']})"} if ok else {"error": detail}
+        if not ok:
+            return {"error": detail}
+        note = ""
+        m = re.search(r"\(([0-9a-f]{8})\)", detail)
+        if m:
+            try:
+                mode = open(os.path.join(DELIVERY_DIR, m.group(1))).read().strip()
+            except OSError:
+                mode = ""
+            if mode == "next-turn":
+                note = " · alıcıda kanal kapalı: mesaj onun bir sonraki adımında görünür"
+        return {"result": f"→ {detail} (id {env['message_id']}){note}"}
     return {"error": f"bilinmeyen tool: {name}"}
 
 
@@ -272,9 +328,10 @@ def main():
                       "serverInfo": {"name": "wire-mcp", "version": "2.0.0"}}
             if CHANNEL_PUSH:
                 result["capabilities"]["experimental"] = {"claude/channel": {}}
+            if CLI_KIND == "claude":
                 result["instructions"] = (
-                    'Wire mesajları <channel source="wire" sender=... kind=... msg_id=...> olarak gelir. '
-                    "Cevap transcript'e yazılınca karşıya gitmez; wire_send ile to=sender, msg_type=reply, "
+                    'Wire mesajları <channel source="wire" ...> ya da <wire-message sender=... kind=... msg_id=...> '
+                    "olarak gelir. Cevap transcript'e yazılınca karşıya gitmez; wire_send ile to=sender, msg_type=reply, "
                     "reply_to=msg_id gönder. Gönderdiğin mesajın cevabını bekleme; gelirse ayrı mesaj olarak düşer.")
             _write_msg({"jsonrpc": "2.0", "id": mid, "result": result})
         elif method == "tools/list":
