@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""
+wire-mcp: ~/bin/wire soket ağını MCP sunucusu olarak CLI'lara (Claude Code,
+Codex...) açar. Araçlar: wire_send, wire_discover, wire_whoami.
+
+Gelen mesaj kuyrukta beklemez, modelin önüne itilir:
+  Claude: notifications/claude/channel (WIRE_MCP_CHANNEL=1 ile açılır)
+  Codex:  `codex queue --thread <uuid>` (Codex boşa düşünce turu başlatır)
+  OpenCode: ~/.nakata/wire-opencode/<pid>/ kuyruğu; ~/.config/opencode/plugin/wire-inbox.js aktif oturuma gönderir
+"""
+import atexit
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+_spec = importlib.util.spec_from_loader(
+    "wirelib", importlib.machinery.SourceFileLoader("wirelib", os.path.expanduser("~/bin/wire")))
+wire = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(wire)
+
+CODEX_BIN = os.environ.get("CODEX_BIN", os.path.expanduser("~/.local/bin/codex"))
+CHANNEL_PUSH = os.environ.get("WIRE_MCP_CHANNEL") == "1"
+_stdout_lock = threading.Lock()
+
+
+def _parent_comm():
+    try:
+        comm = subprocess.run(["ps", "-o", "comm=", "-p", str(os.getppid())],
+                              capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return ""
+    return os.path.basename(comm)
+
+
+def _claude_session_name():
+    for pid in (os.getppid(), os.environ.get("CLAUDE_PID")):
+        if not pid:
+            continue
+        data = wire._read_json(os.path.expanduser(f"~/.claude/sessions/{pid}.json"))
+        name = (data or {}).get("name", "")
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", name or ""):
+            return name
+    return None
+
+
+_PARENT_COMM = _parent_comm()
+CLI_KIND = _PARENT_COMM if _PARENT_COMM in ("codex", "opencode") else "claude"
+OPENCODE_SPOOL = os.path.expanduser(f"~/.nakata/wire-opencode/{os.getppid()}")
+if CLI_KIND in ("codex", "opencode"):
+    DEFAULT_NAME = f"{CLI_KIND}-{os.getppid()}"
+else:
+    session = _claude_session_name()
+    DEFAULT_NAME = f"claude-{session}" if session else f"wire-mcp-{os.getpid()}"
+CLI_NAME = os.environ.get("WIRE_MCP_NAME", DEFAULT_NAME)
+
+
+def _identity():
+    """Bu ada ait kimlik; yoksa üret. Ad = adres, Claude'daki gibi."""
+    wire._dirs()
+    ident = wire.identity_for_name(CLI_NAME)
+    if ident:
+        return ident["id"]
+    out = subprocess.run([os.path.expanduser("~/bin/wire"), "init", "--hostname", CLI_NAME],
+                         capture_output=True, text=True, timeout=10).stdout
+    m = re.search(r"Agent:\s*([0-9a-f]+)", out)
+    return m.group(1) if m else None
+
+
+MY_ID = _identity()
+
+
+def _write_msg(obj):
+    with _stdout_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+
+# ---- gelen mesajı modelin önüne itme ---------------------------------------
+
+def _push_channel(msg):
+    meta = {"sender": msg["from"], "kind": msg["type"], "msg_id": msg.get("id")}
+    for key in ("reply_to", "status", "share_type"):
+        if msg.get(key):
+            meta[key] = msg[key]
+    text = msg.get("payload", msg.get("task", msg.get("content", "")))
+    _write_msg({"jsonrpc": "2.0", "method": "notifications/claude/channel",
+                "params": {"content": text, "meta": {k: v for k, v in meta.items() if v}}})
+
+
+def _codex_thread_ids():
+    try:
+        out = subprocess.run(["lsof", "-p", str(os.getppid())], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        out = ""
+    ids = set(re.findall(r"thread-writer-locks/([0-9a-f-]{36})\.lock", out))
+    if not ids:
+        return ids
+    try:
+        con = sqlite3.connect(f"file:{os.path.expanduser('~/.codex/state_5.sqlite')}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = con.execute("select id, thread_source from threads where id in (%s)" % ",".join("?" * len(ids)),
+                               sorted(ids)).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return ids
+    known = dict(rows)
+    return {tid for tid in ids if known.get(tid) in (None, "user")}
+
+
+def _cli_body(msg):
+    kind = msg["type"]
+    text = msg.get("payload", msg.get("task", msg.get("content", "")))
+    body = f"[{kind.upper()} <{msg['from']}>] {text}"
+    if kind != "reply" and msg.get("id"):
+        body += (f"\n\n(Wire mesajı, id={msg['id']}. Cevabını wire_send ile yolla: "
+                 f"to={msg['from']}, msg_type=reply, reply_to={msg['id']}.)")
+    return body
+
+
+def _push_opencode(msg):
+    os.makedirs(OPENCODE_SPOOL, mode=0o700, exist_ok=True)
+    name = f"{time.time_ns()}-{re.sub(r'[^A-Za-z0-9_-]', '', str(msg.get('id') or 'x'))[:64]}.json"
+    tmp = os.path.join(OPENCODE_SPOOL, f".{name}.tmp")
+    with open(tmp, "w") as f:
+        json.dump({"text": _cli_body(msg)}, f)
+    os.replace(tmp, os.path.join(OPENCODE_SPOOL, name))
+
+
+def _push_codex(msg):
+    body = _cli_body(msg)
+
+    def run():
+        deadline = time.monotonic() + 30 * 60
+        delay = 3
+        while time.monotonic() < deadline:
+            for tid in _codex_thread_ids():
+                try:
+                    r = subprocess.run([CODEX_BIN, "queue", "--thread", tid, "--message", body],
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    if r.returncode == 0 and "Queued message" in r.stdout + r.stderr:
+                        return
+                except Exception:
+                    pass
+            time.sleep(delay)
+            delay = min(delay * 2, 30)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _on_message(msg):
+    if msg.get("status") == "acknowledged":
+        return
+    if CLI_KIND == "codex":
+        _push_codex(msg)
+    elif CLI_KIND == "opencode":
+        _push_opencode(msg)
+    elif CHANNEL_PUSH:
+        _push_channel(msg)
+
+
+def _cleanup_live(*_):
+    if MY_ID:
+        for ext in (".sock", ".json"):
+            try:
+                os.unlink(os.path.join(wire.LIVE_DIR, MY_ID + ext))
+            except OSError:
+                pass
+    if CLI_KIND == "opencode":
+        try:
+            os.rmdir(OPENCODE_SPOOL)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_live)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+
+def _start_listener():
+    """Aynı adla açılan ikinci süreç (codex MCP'yi iki kez başlatır) dinlemez, sadece gönderir."""
+    if not MY_ID:
+        return
+    fd = os.open(os.path.join(wire.IDENT_DIR, f"{MY_ID}.json"), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return
+    threading.Thread(target=wire.listen, args=(MY_ID, CLI_NAME, _on_message), daemon=True).start()
+
+
+# ---- araçlar -------------------------------------------------------------------
+
+TOOLS = [
+    {
+        "name": "wire_send",
+        "description": "Wire üzerinden mesaj gönder (Claude SendMessage gibi). Beklemez, hemen döner; cevap gelirse ayrı mesaj olarak sana düşer. msg_type: ask (soru), reply (cevap), delegate (görev devret), share (paylaş).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "Hedef: peer adı (wire_discover'daki, örn. codex-1234, nakata-..., macmini-40) ya da peer id"},
+                "msg_type": {"type": "string", "enum": ["ask", "reply", "delegate", "share"]},
+                "message": {"type": "string"},
+                "reply_to": {"type": "string", "description": "Cevaplanan isteğin message id değeri"},
+                "reply_status": {"type": "string", "enum": ["acknowledged", "completed", "failed"]},
+            },
+            "required": ["to", "message"],
+        },
+    },
+    {"name": "wire_discover", "description": "Online wire peer'larını listele.",
+     "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wire_whoami", "description": "Bu CLI'ın wire kimliğini göster.",
+     "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {}}},
+]
+
+
+def _handle_tool(name, args):
+    if not MY_ID:
+        return {"error": "wire kimliği üretilemedi"}
+    if name == "wire_whoami":
+        return {"result": f"{MY_ID} @ {CLI_NAME}"}
+    if name == "wire_discover":
+        peers = [p for p in wire.live_peers() if p["id"] != MY_ID]
+        return {"result": "\n".join(f"● {p['id']} @ {p['hostname']} [online]" for p in peers) or "Online peer yok."}
+    if name == "wire_send":
+        to, message = args.get("to", "").strip(), args.get("message", "")
+        if not to or not message:
+            return {"error": "to ve message zorunlu"}
+        try:
+            env = wire.build_envelope(MY_ID, to, args.get("msg_type", "ask"), message,
+                                      args.get("reply_to"), args.get("reply_status"))
+        except SystemExit as exc:
+            return {"error": str(exc)}
+        ok, detail = wire.deliver(env)
+        return {"result": f"→ {detail} (id {env['message_id']})"} if ok else {"error": detail}
+    return {"error": f"bilinmeyen tool: {name}"}
+
+
+def _serve_tool(mid, name, args):
+    try:
+        res = _handle_tool(name, args)
+    except Exception as exc:
+        res = {"error": str(exc)}
+    _write_msg({"jsonrpc": "2.0", "id": mid, "result": {
+        "isError": "error" in res,
+        "content": [{"type": "text", "text": res.get("error", res.get("result", ""))}]}})
+
+
+def main():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            _start_listener()
+            result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "wire-mcp", "version": "2.0.0"}}
+            if CHANNEL_PUSH:
+                result["capabilities"]["experimental"] = {"claude/channel": {}}
+                result["instructions"] = (
+                    'Wire mesajları <channel source="wire" sender=... kind=... msg_id=...> olarak gelir. '
+                    "Cevap transcript'e yazılınca karşıya gitmez; wire_send ile to=sender, msg_type=reply, "
+                    "reply_to=msg_id gönder. Gönderdiğin mesajın cevabını bekleme; gelirse ayrı mesaj olarak düşer.")
+            _write_msg({"jsonrpc": "2.0", "id": mid, "result": result})
+        elif method == "tools/list":
+            _write_msg({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            params = msg.get("params", {})
+            threading.Thread(target=_serve_tool, args=(mid, params.get("name", ""), params.get("arguments", {})),
+                             daemon=True).start()
+        elif method == "ping":
+            _write_msg({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif mid is not None:
+            _write_msg({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method bulunamadı: {method}"}})
+
+
+if __name__ == "__main__":
+    main()

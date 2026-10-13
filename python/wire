@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""
+wire: aynı makinedeki CLI ajanları (Claude, Codex, Nakata...) arası mesajlaşma.
+
+Claude Code'un kendi çapraz-oturum modeliyle aynı: her dinleyen süreç bir unix
+soketi açar, keşif = soket klasörünü listelemek, gönderim = karşı sokete tek
+satır JSON yazmak, canlılık = bağlantı kabul ediliyor mu. Relay yok, anahtar yok,
+kalp atışı yok, çöpçü yok.
+
+Dizin: ~/.wire/
+  identities/<id>.json   init ile üretilen ad kaydı {id, hostname}
+  default                varsayılan kimlik id'si (whoami --id verilmezse)
+  live/<id>.sock         dinleyen sürecin soketi
+  live/<id>.json         {id, hostname, pid} (keşif için ad)
+
+Komut yüzü eski Rust ikilisiyle aynı: init, whoami, list, rename, register,
+listen, inbox, send, post, discover, share, broadcast, history, relay.
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+import uuid
+
+WIRE_DIR = os.path.expanduser(os.environ.get("WIRE_DIR", "~/.wire"))
+IDENT_DIR = os.path.join(WIRE_DIR, "identities")
+LIVE_DIR = os.path.join(WIRE_DIR, "live")
+DEFAULT_FILE = os.path.join(WIRE_DIR, "default")
+KINDS = ("ask", "delegate", "share", "reply")
+TEXT_KEY = {"delegate": "task", "share": "content"}
+ACK = b'{"ok":true}\n'
+
+
+def _dirs():
+    for d in (IDENT_DIR, LIVE_DIR):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z"
+
+
+def _new_id(n=8):
+    return uuid.uuid4().hex[:n]
+
+
+def _read_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path, data):
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+# ---- kimlik --------------------------------------------------------------
+
+def identity(agent_id):
+    return _read_json(os.path.join(IDENT_DIR, f"{agent_id}.json"))
+
+
+def identity_for_name(hostname):
+    """Ad → kimlik, dizini taramadan (names/<ad> işaretçisi)."""
+    try:
+        with open(os.path.join(IDENT_DIR, "names", hostname)) as fh:
+            ident = identity(fh.read().strip())
+            return ident if ident and ident.get("hostname") == hostname else None
+    except OSError:
+        return None
+
+
+def default_id():
+    try:
+        with open(DEFAULT_FILE) as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
+
+
+def cmd_init(a):
+    _dirs()
+    agent_id = _new_id()
+    while identity(agent_id):
+        agent_id = _new_id()
+    _write_json(os.path.join(IDENT_DIR, f"{agent_id}.json"),
+                {"id": agent_id, "hostname": a.hostname, "created_at": _now()})
+    os.makedirs(os.path.join(IDENT_DIR, "names"), exist_ok=True)
+    with open(os.path.join(IDENT_DIR, "names", a.hostname), "w") as fh:
+        fh.write(agent_id + "\n")
+    if not default_id():
+        with open(DEFAULT_FILE, "w") as fh:
+            fh.write(agent_id + "\n")
+    print(f"Agent: {agent_id} @ {a.hostname}")
+
+
+def cmd_whoami(a):
+    agent_id = a.id or default_id()
+    ident = identity(agent_id) if agent_id else None
+    if not ident:
+        print("no identity; run `wire init --hostname <name>`")
+        return 1
+    print(f"{ident['id']} @ {ident['hostname']}")
+
+
+def cmd_list(a):
+    _dirs()
+    for f in sorted(os.listdir(IDENT_DIR)):
+        if not f.endswith(".json"):
+            continue
+        ident = _read_json(os.path.join(IDENT_DIR, f))
+        if ident:
+            print(f"{ident['id']} @ {ident['hostname']}")
+
+
+def cmd_rename(a):
+    path = os.path.join(IDENT_DIR, f"{a.id}.json")
+    ident = _read_json(path)
+    if not ident:
+        print(f"unknown identity {a.id}", file=sys.stderr)
+        return 1
+    ident["hostname"] = a.hostname
+    _write_json(path, ident)
+    live = os.path.join(LIVE_DIR, f"{a.id}.json")
+    rec = _read_json(live)
+    if rec:
+        rec["hostname"] = a.hostname
+        _write_json(live, rec)
+    print(f"renamed {a.id} -> {a.hostname}")
+
+
+def cmd_register(a):
+    if not identity(a.id):
+        print(f"unknown identity {a.id}", file=sys.stderr)
+        return 1
+    print(f"registered {a.id}")
+
+
+# ---- keşif ----------------------------------------------------------------
+
+def _sock_dir():
+    """AF_UNIX yolu 104 karakteri aşamaz; uzun HOME'larda kısa bir symlink üzerinden gidilir."""
+    if len(LIVE_DIR) + 16 <= 100:
+        return LIVE_DIR
+    import hashlib
+    link = f"/tmp/.wire-{os.getuid()}-{hashlib.sha1(LIVE_DIR.encode()).hexdigest()[:8]}"
+    if not os.path.islink(link):
+        try:
+            os.symlink(LIVE_DIR, link)
+        except FileExistsError:
+            pass
+    return link
+
+
+def _sock_path(agent_id):
+    return os.path.join(_sock_dir(), f"{agent_id}.sock")
+
+
+def _probe(agent_id, timeout=0.5):
+    """Soket bağlantı kabul ediyorsa canlı. Etmiyorsa kalıntıyı temizle."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(_sock_path(agent_id))
+        return True
+    except OSError:
+        for path in (_sock_path(agent_id), os.path.join(LIVE_DIR, agent_id + ".json")):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return False
+    finally:
+        s.close()
+
+
+def live_peers():
+    _dirs()
+    peers = []
+    for f in sorted(os.listdir(LIVE_DIR)):
+        if not f.endswith(".json"):
+            continue
+        rec = _read_json(os.path.join(LIVE_DIR, f))
+        if not rec or not rec.get("id"):
+            continue
+        if _probe(rec["id"]):
+            peers.append({"id": rec["id"], "hostname": rec.get("hostname", rec["id"]),
+                          "pid": rec.get("pid"), "status": "online", "online": True})
+    return peers
+
+
+def resolve_target(target, peers):
+    t = target.strip().lower()
+    exact = [p for p in peers if p["id"].lower() == t or p["hostname"].lower() == t]
+    if len(exact) == 1:
+        return exact[0]
+    short = [p for p in peers if p["hostname"].lower().startswith("claude-")
+             and p["hostname"].lower()[len("claude-"):] == t]
+    if len(short) == 1:
+        return short[0]
+    prefix = [p for p in peers if p["hostname"].lower().startswith(t)]
+    if len(prefix) == 1:
+        return prefix[0]
+    if len(exact) > 1 or len(prefix) > 1:
+        ids = ", ".join(p["id"] for p in (exact or prefix))
+        raise SystemExit(f"error: ambiguous target '{target}': {ids}")
+    online = ", ".join(f"{p['hostname']} ({p['id']})" for p in peers) or "none"
+    raise SystemExit(f"error: peer '{target}' is not online. Online: {online}")
+
+
+def cmd_discover(a):
+    peers = live_peers()
+    if a.json:
+        print(json.dumps(peers))
+        return
+    for p in peers:
+        print(f"● {p['id']} @ {p['hostname']} [online]")
+
+
+# ---- gönderim -------------------------------------------------------------
+
+def build_envelope(sender, to, kind, text, reply_to=None, status=None, share_type=None, tag=None):
+    if kind not in KINDS:
+        raise SystemExit(f"error: msg-type must be one of {', '.join(KINDS)}")
+    env = {"id": uuid.uuid4().hex, "message_id": uuid.uuid4().hex, "type": kind,
+           "from": sender, "to": to, "timestamp": _now(), "text": text}
+    if kind == "reply" and reply_to:
+        env["reply_to"] = reply_to
+    if kind == "reply" and status:
+        env["status"] = status
+    if kind == "share":
+        env["share_type"] = (share_type or "fact").lower()
+        if tag:
+            env["ontology_tag"] = tag
+    return env
+
+
+def deliver(env, timeout=5.0):
+    """Zarfı alıcının soketine yaz, alındı onayını bekle. Döner: (ok, detail)."""
+    peers = live_peers()
+    try:
+        target = resolve_target(env["to"], peers)
+    except SystemExit as exc:
+        return False, str(exc)
+    env["to"] = target["id"]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(_sock_path(target["id"]))
+        s.sendall((json.dumps(env) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        ok = b'"ok":true' in buf or b'"ok": true' in buf
+        return ok, f"{target['hostname']} ({target['id']})"
+    except OSError as exc:
+        return False, f"error: could not deliver to {target['hostname']}: {exc}"
+    finally:
+        s.close()
+
+
+def cmd_send(a):
+    sender = a.sender or default_id()
+    if not sender:
+        print("error: --from required (no default identity)", file=sys.stderr)
+        return 1
+    env = build_envelope(sender, a.to, a.msg_type, a.message, a.reply_to, a.reply_status,
+                         a.share_type, a.ontology_tag)
+    if a.emit_only:
+        out = {"message_id": env["message_id"], "envelope_id": env["id"], "envelope": env}
+        print(json.dumps(out) if a.json else json.dumps(env))
+        return
+    ok, detail = deliver(env)
+    if not ok:
+        print(detail, file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps({"message_id": env["message_id"], "envelope_id": env["id"],
+                          "to": env["to"], "status": "accepted", "delivery": "delivered"}))
+    else:
+        print(f"sent {env['message_id']} -> {detail}")
+
+
+def cmd_post(a):
+    """stdin'den zarf al, teslim et. Nakata'nın eski HTTP /send çağrısının yerine."""
+    try:
+        env = json.loads(sys.stdin.read())
+    except ValueError:
+        print(json.dumps({"status": "rejected", "error": "invalid envelope json", "retryable": False}))
+        return 1
+    if "text" not in env:
+        env["text"] = env.get("payload", env.get("task", env.get("content", "")))
+    ok, detail = deliver(env)
+    if ok:
+        print(json.dumps({"status": "accepted", "delivery": "dispatched", "to": env["to"]}))
+        return 0
+    print(json.dumps({"status": "rejected", "error": detail, "retryable": True}))
+    return 1
+
+
+def cmd_share(a):
+    a.msg_type = "share"
+    a.message = a.content
+    a.reply_to = a.reply_status = None
+    a.emit_only = False
+    return cmd_send(a)
+
+
+def cmd_broadcast(a):
+    sender = a.sender or default_id()
+    results = []
+    for p in live_peers():
+        if p["id"] == sender:
+            continue
+        env = build_envelope(sender, p["id"], a.msg_type, a.message)
+        ok, detail = deliver(env)
+        results.append({"to": p["id"], "hostname": p["hostname"], "ok": ok, "detail": detail})
+    print(json.dumps(results) if a.json else "\n".join(
+        f"{'✓' if r['ok'] else '✗'} {r['hostname']} ({r['to']})" for r in results) or "no peers")
+
+
+def cmd_history(a):
+    print("")
+
+
+def cmd_relay(a):
+    print("relay yok: wire doğrudan soketle çalışır", file=sys.stderr)
+    return 0
+
+
+# ---- dinleme ---------------------------------------------------------------
+
+def _inbound_line(env):
+    kind = env.get("type", "ask")
+    out = {"type": kind, "from": env.get("from", "?"), "id": env.get("message_id") or env.get("id"),
+           "timestamp": env.get("timestamp", _now())}
+    for key in ("reply_to", "status", "share_type", "ontology_tag"):
+        if env.get(key):
+            out[key] = env[key]
+    out[TEXT_KEY.get(kind, "payload")] = env.get("text", "")
+    return out
+
+
+def listen(agent_id, hostname, emit, idle_seconds=None):
+    """Soketi aç, gelen her zarfı emit(dict) ile ver. idle_seconds dolunca döner."""
+    _dirs()
+    sock_path = _sock_path(agent_id)
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    server.listen(16)
+    server.settimeout(0.5)
+    _write_json(os.path.join(LIVE_DIR, f"{agent_id}.json"),
+                {"id": agent_id, "hostname": hostname, "pid": os.getpid(), "since": _now()})
+    stop = threading.Event()
+
+    def cleanup(*_):
+        stop.set()
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, cleanup)
+
+    def serve(conn):
+        conn.settimeout(5)
+        buf = b""
+        try:
+            while not buf.endswith(b"\n"):
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            env = json.loads(buf.decode())
+            conn.sendall(ACK)
+            emit(_inbound_line(env))
+        except (OSError, ValueError):
+            pass
+        finally:
+            conn.close()
+
+    last = time.monotonic()
+    try:
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                if idle_seconds is not None and time.monotonic() - last > idle_seconds:
+                    break
+                continue
+            last = time.monotonic()
+            threading.Thread(target=serve, args=(conn,), daemon=True).start()
+    finally:
+        server.close()
+        for path in (sock_path, os.path.join(LIVE_DIR, agent_id + ".json")):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _print_line(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _display_line(msg):
+    """Eski Rust görünüm biçimi: [ASK <from> #<id>] metin, [REPLY <from> #<id> re:<rt>] metin."""
+    head = msg["type"].upper()
+    if msg["type"] == "share":
+        head += ":" + msg.get("share_type", "fact").capitalize()
+    tag = [head, msg["from"]]
+    if msg.get("id"):
+        tag.append("#" + msg["id"])
+    if msg.get("reply_to"):
+        tag.append("re:" + msg["reply_to"])
+    if msg.get("status"):
+        tag.append("status:" + msg["status"])
+    text = msg.get("payload", msg.get("task", msg.get("content", "")))
+    sys.stdout.write("[" + " ".join(tag) + "] " + text + "\n")
+    sys.stdout.flush()
+
+
+def cmd_listen(a):
+    ident = identity(a.id)
+    if not ident:
+        print(f"unknown identity {a.id}; run `wire init`", file=sys.stderr)
+        return 1
+    if a.json:
+        _print_line({"type": "ready", "id": a.id, "hostname": ident["hostname"]})
+        listen(a.id, ident["hostname"], _print_line, a.timeout)
+    else:
+        print(f"Listening as {a.id} @ {ident['hostname']}", flush=True)
+        listen(a.id, ident["hostname"], _display_line, a.timeout)
+
+
+def cmd_inbox(a):
+    ident = identity(a.id)
+    if not ident:
+        print(f"unknown identity {a.id}", file=sys.stderr)
+        return 1
+    listen(a.id, ident["hostname"], _print_line, max(a.idle_ms, 100) / 1000.0)
+
+
+# ---- argümanlar -------------------------------------------------------------
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="wire", description="Yerel ajanlar arası soket mesajlaşması")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def relay_opt(sp):
+        sp.add_argument("-r", "--relay", default=None, help="yok sayılır (eski yüzle uyum)")
+
+    s = sub.add_parser("init"); s.add_argument("--hostname", required=True); s.set_defaults(fn=cmd_init)
+    s = sub.add_parser("whoami"); s.add_argument("-i", "--id"); s.set_defaults(fn=cmd_whoami)
+    s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("rename"); s.add_argument("--id", required=True); s.add_argument("--hostname", required=True); s.set_defaults(fn=cmd_rename)
+    s = sub.add_parser("register"); s.add_argument("-i", "--id", required=True); relay_opt(s); s.set_defaults(fn=cmd_register)
+    s = sub.add_parser("listen"); s.add_argument("-i", "--id", required=True); s.add_argument("--json", action="store_true")
+    s.add_argument("--timeout", type=float); s.add_argument("--mnemonics", action="store_true"); s.add_argument("--audit-id"); relay_opt(s); s.set_defaults(fn=cmd_listen)
+    s = sub.add_parser("inbox"); s.add_argument("-i", "--id", required=True); s.add_argument("--idle-ms", type=int, default=2000); relay_opt(s); s.set_defaults(fn=cmd_inbox)
+    s = sub.add_parser("send"); s.add_argument("-f", "--from", dest="sender"); s.add_argument("-t", "--to", required=True)
+    s.add_argument("-y", "--msg-type", default="ask"); s.add_argument("-m", "--message", required=True)
+    s.add_argument("--reply-to"); s.add_argument("--reply-status", choices=["acknowledged", "completed", "failed"])
+    s.add_argument("--share-type", default="fact"); s.add_argument("--ontology-tag"); s.add_argument("--emit-only", action="store_true")
+    s.add_argument("--json", action="store_true"); s.add_argument("--audit-id"); relay_opt(s); s.set_defaults(fn=cmd_send)
+    s = sub.add_parser("post"); relay_opt(s); s.set_defaults(fn=cmd_post)
+    s = sub.add_parser("share"); s.add_argument("-f", "--from", dest="sender"); s.add_argument("-t", "--to", required=True)
+    s.add_argument("--class", dest="share_type", default="fact"); s.add_argument("--content", required=True); s.add_argument("--tag", dest="ontology_tag")
+    s.add_argument("--json", action="store_true"); s.add_argument("--mnemonics", action="store_true"); relay_opt(s); s.set_defaults(fn=cmd_share)
+    s = sub.add_parser("broadcast"); s.add_argument("-f", "--from", dest="sender"); s.add_argument("-y", "--msg-type", default="ask")
+    s.add_argument("-m", "--message", required=True); s.add_argument("--json", action="store_true"); s.add_argument("--responsive-only", action="store_true"); relay_opt(s); s.set_defaults(fn=cmd_broadcast)
+    s = sub.add_parser("discover"); s.add_argument("--json", action="store_true"); relay_opt(s); s.set_defaults(fn=cmd_discover)
+    s = sub.add_parser("history"); s.add_argument("-i", "--id"); s.add_argument("--since"); relay_opt(s); s.set_defaults(fn=cmd_history)
+    s = sub.add_parser("relay"); s.add_argument("--bind"); s.set_defaults(fn=cmd_relay)
+
+    a = p.parse_args(argv)
+    return a.fn(a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
