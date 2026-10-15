@@ -177,13 +177,23 @@ def _sock_path(agent_id):
 
 
 def _probe(agent_id, timeout=0.5):
-    """Soket bağlantı kabul ediyorsa canlı. Etmiyorsa kalıntıyı temizle."""
+    """Soket bağlantı kabul ediyorsa canlı. Etmiyorsa kalıntıyı temizle.
+
+    Ama çalışan bir listener'a asla dokunma: bağlantı geçici olarak reddedilebilir
+    (accept kuyruğu dolu, süreç meşgul) ve o an 'kalıntı' sanıp soketini silersek
+    süreç ayakta kalmasına rağmen bir daha asla bağlantı kabul edemez — peer kalıcı
+    offline'a düşer. Yalnızca live kaydındaki pid'in gerçekten öldüğünü gördüğümüz
+    kayıtları temizle.
+    """
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
         s.connect(_sock_path(agent_id))
         return True
     except OSError:
+        rec = _read_json(os.path.join(LIVE_DIR, agent_id + ".json"))
+        if rec and rec.get("pid") and _pid_alive(rec.get("pid")):
+            return False
         for path in (_sock_path(agent_id), os.path.join(LIVE_DIR, agent_id + ".json")):
             try:
                 os.unlink(path)
@@ -405,9 +415,10 @@ def listen(agent_id, hostname, emit, idle_seconds=None):
         finally:
             conn.close()
 
+    parent = os.getppid()
     last = time.monotonic()
     try:
-        while not stop.is_set():
+        while not stop.is_set() and os.getppid() == parent:
             try:
                 conn, _ = server.accept()
             except socket.timeout:
