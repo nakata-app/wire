@@ -11,6 +11,26 @@ export const WireInbox = async ({ client }) => {
 
 	const pending = () => (existsSync(spool) ? readdirSync(spool).filter((name) => name.endsWith(".json")).sort() : []);
 
+	// Bir sessionID yalniz KOK oturumsa (parentID yok) wire hedefi olur.
+	// Arka plan subagent/child oturumlari (parentID dolu) mesaji CALAMAZ.
+	const isRoot = async (id) => {
+		try {
+			const { data, error } = await client.session.get({ path: { id } });
+			if (error || !data) return false;
+			return !data.parentID;
+		} catch {
+			return false;
+		}
+	};
+
+	const adopt = async (id) => {
+		if (!id || id === sessionID) return;
+		if (await isRoot(id)) {
+			sessionID = id;
+			drain().catch(() => {});
+		}
+	};
+
 	const drain = async () => {
 		if (draining) return;
 		draining = true;
@@ -50,9 +70,21 @@ export const WireInbox = async ({ client }) => {
 		}
 	};
 
+	// Baslangicta acik kok oturumu bul: event beklemeden hedef belli olsun
+	// ("oturum acik ama henuz event gelmedi" bosluğunu kapatir).
+	try {
+		const { data } = await client.session.list();
+		const roots = (data ?? []).filter((s) => s && !s.parentID);
+		if (roots.length) {
+			roots.sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0));
+			sessionID = roots[0].id;
+		}
+	} catch {
+		// server hazir degilse eventler yakalar
+	}
+
 	// Olay-tabanli anlik teslim: spool'un ebeveynini izle (spool mesaj gelince
-	// wire-mcp tarafindan olusturulur, bu yuzden ebeveyni izlemek gerekir).
-	// macOS FSEvents recursive izlemeyi destekler, alt pid klasorunu de yakalar.
+	// wire-mcp tarafindan olusturulur). macOS FSEvents recursive izler.
 	try {
 		mkdirSync(parent, { recursive: true });
 		const w = watch(parent, { recursive: true }, () => {
@@ -63,20 +95,17 @@ export const WireInbox = async ({ client }) => {
 		// watch kurulamazsa poll yine yakalar
 	}
 
-	// Fallback poll: watch nadiren olay kacirirsa mesaj kaybolmasin (seyrek, 5sn).
+	// Fallback poll: watch nadiren olay kacirirsa mesaj kaybolmasin (seyrek).
 	setInterval(drain, 5000).unref?.();
 
-	// Baslangicta birikmis mesaj varsa hemen dene.
 	drain().catch(() => {});
 
 	return {
 		event: async ({ event }) => {
 			if (event.type === "message.updated" && event.properties?.info?.sessionID) {
-				sessionID = event.properties.info.sessionID;
-				drain().catch(() => {});
+				await adopt(event.properties.info.sessionID);
 			} else if (event.type === "session.created" && event.properties?.info?.id) {
-				sessionID = event.properties.info.id;
-				drain().catch(() => {});
+				await adopt(event.properties.info.id);
 			}
 		},
 	};
