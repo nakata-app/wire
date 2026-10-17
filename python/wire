@@ -181,7 +181,7 @@ def _probe(agent_id, timeout=0.5):
 
     Ama çalışan bir listener'a asla dokunma: bağlantı geçici olarak reddedilebilir
     (accept kuyruğu dolu, süreç meşgul) ve o an 'kalıntı' sanıp soketini silersek
-    süreç ayakta kalmasına rağmen bir daha asla bağlantı kabul edemez — peer kalıcı
+    süreç ayakta kalmasına rağmen bir daha asla bağlantı kabul edemez, peer kalıcı
     offline'a düşer. Yalnızca live kaydındaki pid'in gerçekten öldüğünü gördüğümüz
     kayıtları temizle.
     """
@@ -375,20 +375,30 @@ def _inbound_line(env):
 
 
 def listen(agent_id, hostname, emit, idle_seconds=None):
-    """Soketi aç, gelen her zarfı emit(dict) ile ver. idle_seconds dolunca döner."""
+    """Soketi aç, gelen her zarfı emit(dict) ile ver. idle_seconds dolunca döner.
+    Kimliği canlı başka bir süreç dinliyorsa soketini çalmaz; soket dosyası dışarıdan
+    silinirse (CLI temizliği, reboot'ta /tmp) yeniden bind eder."""
     _dirs()
     sock_path = _sock_path(agent_id)
-    try:
-        os.unlink(sock_path)
-    except OSError:
-        pass
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(sock_path)
-    os.chmod(sock_path, 0o600)
-    server.listen(16)
-    server.settimeout(0.5)
-    _write_json(os.path.join(LIVE_DIR, f"{agent_id}.json"),
-                {"id": agent_id, "hostname": hostname, "pid": os.getpid(), "since": _now()})
+    live_json = os.path.join(LIVE_DIR, f"{agent_id}.json")
+    owner = (_read_json(live_json) or {}).get("pid")
+    if owner != os.getpid() and _probe(agent_id):
+        raise SystemExit(f"{agent_id} zaten pid {owner} tarafından dinleniyor; soketi çalmıyorum")
+
+    def bind():
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        srv.listen(16)
+        srv.settimeout(0.5)
+        _write_json(live_json, {"id": agent_id, "hostname": hostname, "pid": os.getpid(), "since": _now()})
+        return srv
+
+    server = bind()
     stop = threading.Event()
 
     def cleanup(*_):
@@ -422,6 +432,9 @@ def listen(agent_id, hostname, emit, idle_seconds=None):
             try:
                 conn, _ = server.accept()
             except socket.timeout:
+                if not os.path.exists(sock_path) or not os.path.exists(live_json):
+                    server.close()
+                    server = bind()
                 if idle_seconds is not None and time.monotonic() - last > idle_seconds:
                     break
                 continue
@@ -429,7 +442,7 @@ def listen(agent_id, hostname, emit, idle_seconds=None):
             threading.Thread(target=serve, args=(conn,), daemon=True).start()
     finally:
         server.close()
-        for path in (sock_path, os.path.join(LIVE_DIR, agent_id + ".json")):
+        for path in (sock_path, live_json):
             try:
                 os.unlink(path)
             except OSError:
