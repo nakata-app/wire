@@ -194,8 +194,21 @@ def _cleanup_live(*_):
             pass
 
 
+def _watch_parent():
+    """Ebeveyn CLI ölünce stdin EOF her zaman gelmez: borunun yazma ucu bir alt süreçte
+    kalınca readline sonsuza dek bekler, dinleyici yetim kalır (soket bağlantı kabul eder,
+    arkasında ajan yoktur, gönderen timeout alır). launchd'ye devredilince kendimizi kapatırız."""
+    ppid = os.getppid()
+    while True:
+        time.sleep(2)
+        if os.getppid() != ppid:
+            _cleanup_live()
+            os._exit(0)
+
+
 atexit.register(_cleanup_live)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+threading.Thread(target=_watch_parent, daemon=True).start()
 
 
 def _start_listener():
