@@ -1,0 +1,101 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            pkg: wire-linux-x64
+            bin: wire
+            npm_os: linux
+            npm_cpu: x64
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            pkg: wire-linux-arm64
+            bin: wire
+            npm_os: linux
+            npm_cpu: arm64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            pkg: wire-darwin-x64
+            bin: wire
+            npm_os: darwin
+            npm_cpu: x64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            pkg: wire-darwin-arm64
+            bin: wire
+            npm_os: darwin
+            npm_cpu: arm64
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            pkg: wire-win32-x64
+            bin: wire.exe
+            npm_os: win32
+            npm_cpu: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/${{ matrix.pkg }}
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/${{ matrix.pkg }}/
+          # npm semver: 'v' prefix'ini kaldır (github.ref_name 'v0.1.0' gelir).
+          VERSION="${GITHUB_REF_NAME#v}"
+          cat > dist/${{ matrix.pkg }}/package.json <<EOF
+          {
+            "name": "${{ matrix.pkg }}",
+            "version": "${VERSION}",
+            "os": ["${{ matrix.npm_os }}"],
+            "cpu": ["${{ matrix.npm_cpu }}"]
+          }
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}
+          path: dist/${{ matrix.pkg }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org/
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish wrapper
+        run: |
+          cd npm
+          npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish platform packages
+        run: |
+          for d in dist/*/; do
+            cd "$d"
+            npm publish --access public
+            cd -
+          done
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

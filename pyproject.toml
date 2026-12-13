@@ -1,0 +1,5 @@
+[tool.ruff]
+extend-include = ["python/wire", "python/wire-mcp"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "B", "E731", "SIM115", "S110", "UP041"]
